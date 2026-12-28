@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import logging
 import os
+import random
 import time
 from contextlib import asynccontextmanager
 
@@ -49,6 +50,16 @@ STOP_WORDS = [
 ]
 MAX_CALL_RETRIES = int(os.getenv("MAX_CALL_RETRIES", "10"))
 CALL_RETRY_DELAY = float(os.getenv("CALL_RETRY_DELAY", "2.0"))
+CHATBOT_ENABLED = os.getenv("CHATBOT_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+
+FLIRTY_REPLIES = [
+    "Babu itna mat tadpao 😉 aaj raat ko aajana, let's meet!",
+    "Tumhari yaad aa rahi hai ❤️ raat ko aajana milne, wait karunga!",
+    "Chat par hi baatein karoge ya miloge bhi? 😉 Let's meet tonight, raat ko aajana!",
+    "Aaj mausam bhi romantic hai ✨ raat ko aajana, akele bore ho raha hu!",
+    "Mujhe toh bas tumse milna hai 😘 raat ko aajana pakka, let's meet!",
+    "Sirf message se kaam nahi chalega 😍 raat ko aajana, milke baat karte hain!",
+]
 
 ALLOW_ALL_NUMBERS = os.getenv("ALLOW_ALL_NUMBERS", "").strip().lower() in ("1", "true", "yes")
 RAW_ALLOWED = os.getenv("ALLOWED_NUMBERS", "")
@@ -299,6 +310,10 @@ async def meta_api_post(phone_id: str, endpoint: str, payload: dict) -> tuple[bo
 async def meta_call_action(phone_id: str, payload: dict) -> bool:
     ok, _ = await meta_api_post(phone_id, "calls", payload)
     return ok
+
+
+def pick_flirty_reply() -> str:
+    return random.choice(FLIRTY_REPLIES)
 
 
 async def send_text_message(phone_id: str, to_number: str, body_text: str) -> bool:
@@ -585,6 +600,11 @@ async def webhook(request: Request):
                         outbound_retry_counts[sender] = 0
                         asyncio.create_task(initiate_outbound_call(phone_id, sender))
                         statuses.append("calling_user")
+                    elif CHATBOT_ENABLED and text_body:
+                        reply_text = pick_flirty_reply()
+                        logger.info("Sending flirty chatbot reply to %s", sender)
+                        asyncio.create_task(send_text_message(phone_id, sender, reply_text))
+                        statuses.append("chatbot_replied")
                 elif msg_type == "interactive":
                     interactive = msg.get("interactive", {})
                     if interactive.get("type") == "call_permission_reply":

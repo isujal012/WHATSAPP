@@ -484,6 +484,35 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app_module.apply_volume_command("vol up"), 120)
         self.assertEqual(app_module.apply_volume_command("vol down"), 100)
 
+    async def test_flirty_chatbot_reply(self):
+        chat_payload = {
+            "entry": [
+                {
+                    "changes": [
+                        {
+                            "value": {
+                                "metadata": {"phone_number_id": "123456"},
+                                "messages": [
+                                    {
+                                        "from": "918239900206",
+                                        "type": "text",
+                                        "text": {"body": "hi kya kar rahe ho"},
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+        with patch.object(app_module, "send_text_message", new=AsyncMock(return_value=True)) as mock_msg:
+            resp = await app_module.webhook(FakeRequest(body_bytes=json.dumps(chat_payload).encode()))
+            self.assertEqual(resp, {"status": "chatbot_replied"})
+            await asyncio.sleep(0)
+            mock_msg.assert_awaited_once()
+            sent_text = mock_msg.call_args.args[2]
+            self.assertIn(sent_text, app_module.FLIRTY_REPLIES)
+
 
 if __name__ == "__main__":
     unittest.main()
