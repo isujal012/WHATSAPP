@@ -125,7 +125,7 @@ active_calls: dict[str, RTCPeerConnection] = {}
 pending_outbound_calls: dict[str, str] = {}
 outbound_loop_targets: dict[str, str] = {}
 outbound_retry_counts: dict[str, int] = {}
-outbound_call_meta: dict[str, tuple[str, str, bool]] = {}
+outbound_call_meta: dict[str, tuple[str, str, float, bool]] = {}
 http_client: httpx.AsyncClient | None = None
 
 
@@ -572,7 +572,7 @@ async def initiate_outbound_call(phone_id: str, to_number: str) -> None:
         if extracted_id:
             call_id = extracted_id
             active_calls[call_id] = pc
-            outbound_call_meta[call_id] = (to_number, phone_id, False)
+            outbound_call_meta[call_id] = (to_number, phone_id, time.time(), False)
             logger.info("Outbound call %s initiated to %s", call_id, to_number)
         else:
             logger.warning("Outbound call succeeded without call_id: %s", data)
@@ -594,13 +594,8 @@ async def retry_outbound_call(phone_id: str, to_number: str) -> None:
 
 
 async def handle_outbound_answer(call_id: str, sdp_answer: str) -> None:
-    meta = outbound_call_meta.get(call_id)
-    if meta:
-        to_number, phone_id, _ = meta
-        outbound_call_meta[call_id] = (to_number, phone_id, True)
-        outbound_loop_targets.pop(to_number, None)
-        outbound_retry_counts.pop(to_number, None)
-
+    # Note: Meta sends sdp_type=answer while the call is still ringing,
+    # so do NOT mark the call as answered or stop the retry loop here.
     pc = active_calls.get(call_id)
     if pc is None:
         logger.warning("No active outbound peer connection for call %s", call_id)
@@ -813,8 +808,15 @@ async def webhook(request: Request):
                     await cleanup_call(call_id)
                     meta = outbound_call_meta.pop(call_id, None)
                     if meta:
-                        to_number, out_phone_id, was_answered = meta
-                        if not was_answered and to_number in outbound_loop_targets:
+                        to_number, out_phone_id, start_ts, was_answered = meta
+                        duration = call.get("duration")
+                        elapsed = time.time() - start_ts
+                        answered = was_answered or (duration is not None and int(duration) > 0) or elapsed >= 15.0
+                        if answered:
+                            logger.info("Outbound call %s was answered (elapsed=%.1fs); stopping loop", call_id, elapsed)
+                            outbound_loop_targets.pop(to_number, None)
+                            outbound_retry_counts.pop(to_number, None)
+                        elif to_number in outbound_loop_targets:
                             retries = outbound_retry_counts.get(to_number, 0)
                             if retries < MAX_CALL_RETRIES:
                                 outbound_retry_counts[to_number] = retries + 1
@@ -824,6 +826,13 @@ async def webhook(request: Request):
                                 outbound_loop_targets.pop(to_number, None)
                                 outbound_retry_counts.pop(to_number, None)
                     statuses.append("terminated")
+                elif str(call.get("status", "")).upper() == "ACCEPTED":
+                    meta = outbound_call_meta.get(call_id)
+                    if meta:
+                        to_number, out_phone_id, start_ts, _ = meta
+                        outbound_call_meta[call_id] = (to_number, out_phone_id, start_ts, True)
+                        outbound_loop_targets.pop(to_number, None)
+                        outbound_retry_counts.pop(to_number, None)
 
     if len(statuses) == 1:
         return {"status": statuses[0]}

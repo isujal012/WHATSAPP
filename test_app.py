@@ -425,9 +425,16 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
             mock_ans.assert_awaited_once_with("out-call-1", "v=0\r\n")
 
     async def test_outbound_call_retries_until_accepted(self):
+        import time
+
         app_module.outbound_loop_targets["918239900206"] = "123456"
         app_module.outbound_retry_counts["918239900206"] = 0
-        app_module.outbound_call_meta["out-miss-1"] = ("918239900206", "123456", False)
+        app_module.outbound_call_meta["out-miss-1"] = ("918239900206", "123456", time.time(), False)
+
+        # SDP answer during ringing must NOT stop the loop
+        app_module.active_calls["out-miss-1"] = MagicMock(setRemoteDescription=AsyncMock())
+        await app_module.handle_outbound_answer("out-miss-1", "v=0\r\n")
+        self.assertIn("918239900206", app_module.outbound_loop_targets)
 
         term_payload = {
             "entry": [
@@ -450,10 +457,23 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
             mock_retry.assert_awaited_once_with("123456", "918239900206")
             self.assertEqual(app_module.outbound_retry_counts["918239900206"], 1)
 
-        # Once answered, loop stops
-        app_module.outbound_call_meta["out-hit-2"] = ("918239900206", "123456", False)
-        app_module.active_calls["out-hit-2"] = MagicMock(setRemoteDescription=AsyncMock())
-        await app_module.handle_outbound_answer("out-hit-2", "v=0\r\n")
+        # Once ACCEPTED (or duration > 0), loop stops
+        app_module.outbound_call_meta["out-hit-2"] = ("918239900206", "123456", time.time(), False)
+        term_answered_payload = {
+            "entry": [
+                {
+                    "changes": [
+                        {
+                            "value": {
+                                "metadata": {"phone_number_id": "123456"},
+                                "calls": [{"id": "out-hit-2", "event": "terminate", "duration": 20}],
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+        await app_module.webhook(FakeRequest(body_bytes=json.dumps(term_answered_payload).encode()))
         self.assertNotIn("918239900206", app_module.outbound_loop_targets)
 
     async def test_volume_adjustment_via_chat(self):
