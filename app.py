@@ -563,8 +563,14 @@ async def initiate_outbound_call(phone_id: str, to_number: str) -> None:
             return
 
         calls = data.get("calls") or []
-        if calls and isinstance(calls[0], dict) and calls[0].get("id"):
-            call_id = calls[0]["id"]
+        extracted_id = None
+        if calls and isinstance(calls[0], dict):
+            extracted_id = calls[0].get("id")
+        elif isinstance(data.get("id"), str):
+            extracted_id = data["id"]
+
+        if extracted_id:
+            call_id = extracted_id
             active_calls[call_id] = pc
             outbound_call_meta[call_id] = (to_number, phone_id, False)
             logger.info("Outbound call %s initiated to %s", call_id, to_number)
@@ -767,6 +773,8 @@ async def webhook(request: Request):
                         reply = interactive.get("call_permission_reply", {})
                         if reply.get("response") == "accept" and pending_outbound_calls.pop(sender, None):
                             logger.info("Call permission granted by %s; initiating outbound call", sender)
+                            outbound_loop_targets[sender] = phone_id
+                            outbound_retry_counts[sender] = 0
                             asyncio.create_task(initiate_outbound_call(phone_id, sender))
                             statuses.append("calling_user")
 
@@ -776,6 +784,7 @@ async def webhook(request: Request):
                 call_id = call.get("id")
                 event = call.get("event")
                 caller = "".join(ch for ch in str(call.get("from", "")) if ch.isdigit())
+                logger.info("Webhook call id=%s event=%s status=%s", call_id, event, call.get("status"))
 
                 if not call_id or not phone_id:
                     continue
