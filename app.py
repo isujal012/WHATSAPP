@@ -170,6 +170,7 @@ class AudioFileTrack(MediaStreamTrack):
                 packet = next(self._packet_iter)
                 for decoded in packet.decode():
                     for resampled in self._resampler.resample(decoded):
+                        resampled.pts = None
                         self._fifo.write(resampled)
             except StopIteration:
                 # Loop from the beginning when the track ends
