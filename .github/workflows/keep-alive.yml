@@ -1,0 +1,18 @@
+name: Keep Render Service Awake
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping-health:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping /health endpoint
+        env:
+          HEALTH_URL: ${{ vars.RENDER_HEALTH_URL || 'https://whatsapp-auto-pickup.onrender.com/health' }}
+        run: |
+          echo "Pinging $HEALTH_URL"
+          curl -fsS --max-time 30 "$HEALTH_URL"
+          echo ""

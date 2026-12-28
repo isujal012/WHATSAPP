@@ -22,7 +22,8 @@ Auto-answers incoming WhatsApp Business Calling API calls only from pre-selected
    - Callback URL: `https://<your-app>.onrender.com/webhook`
    - Verify token: same value as `VERIFY_TOKEN`
    - Subscribe to the **`calls`** webhook field.
-5. (Recommended) Add a free uptime monitor hitting `https://<your-app>.onrender.com/health` every 10 minutes so Render Free doesn't sleep (15-min idle sleep causes a ~1-minute cold start).
+5. **Keep Render Free awake (included):** A GitHub Actions workflow ([keep-alive.yml](.github/workflows/keep-alive.yml)) pings `/health` every 10 minutes automatically.
+   - By default it pings `https://whatsapp-auto-pickup.onrender.com/health`. If Render gives your service a different URL, set a repository variable **`RENDER_HEALTH_URL`** (`https://<your-app>.onrender.com/health`) in **GitHub -> Settings -> Secrets and variables -> Actions -> Variables**.
 
 ## Running Tests Locally
 ```bash
