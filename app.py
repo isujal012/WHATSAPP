@@ -52,6 +52,19 @@ MAX_CALL_RETRIES = int(os.getenv("MAX_CALL_RETRIES", "10"))
 CALL_RETRY_DELAY = float(os.getenv("CALL_RETRY_DELAY", "2.0"))
 CHATBOT_ENABLED = os.getenv("CHATBOT_ENABLED", "true").strip().lower() in ("1", "true", "yes")
 TYPING_DELAY_ENABLED = os.getenv("TYPING_DELAY_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini").strip()
+AI_SYSTEM_PROMPT = os.getenv(
+    "AI_SYSTEM_PROMPT",
+    (
+        "You are a warm, caring, slightly playful Indian girlfriend texting your boyfriend on WhatsApp in natural Hinglish. "
+        "Reply like a real human girlfriend: short, casual, affectionate 1-2 sentence texts, using natural emojis sparingly. "
+        "Never sound robotic, never repeat the same line, and never sound transactional."
+    ),
+)
 
 GREETING_REPLIES = [
     "Hii jaan 😊 kahan gayab the itni der se?",
@@ -83,6 +96,7 @@ GIRLFRIEND_REPLIES = [
 ]
 
 last_chatbot_reply: dict[str, str] = {}
+chat_histories: dict[str, list[dict[str, str]]] = {}
 
 ALLOW_ALL_NUMBERS = os.getenv("ALLOW_ALL_NUMBERS", "").strip().lower() in ("1", "true", "yes")
 RAW_ALLOWED = os.getenv("ALLOWED_NUMBERS", "")
@@ -373,9 +387,85 @@ async def mark_message_read(phone_id: str, message_id: str) -> None:
     )
 
 
-async def send_human_reply(phone_id: str, to_number: str, reply_text: str, message_id: str = "") -> None:
+async def generate_ai_reply(text_body: str, sender: str) -> str:
+    history = chat_histories.setdefault(sender, [])
+    history.append({"role": "user", "content": text_body})
+    if len(history) > 12:
+        history[:] = history[-12:]
+
+    reply: str | None = None
+    client = http_client
+
+    async def _post(url: str, headers: dict, payload: dict) -> dict | None:
+        try:
+            if client is not None:
+                resp = await client.post(url, headers=headers, json=payload)
+            else:
+                async with httpx.AsyncClient(timeout=15) as tmp:
+                    resp = await tmp.post(url, headers=headers, json=payload)
+            if 200 <= resp.status_code < 300:
+                return resp.json()
+            logger.warning("AI API error status=%s body=%s", resp.status_code, resp.text[:300])
+        except Exception as exc:
+            logger.warning("AI API request failed: %s", exc)
+        return None
+
+    if GEMINI_API_KEY:
+        contents = [
+            {
+                "role": "model" if m["role"] == "assistant" else "user",
+                "parts": [{"text": m["content"]}],
+            }
+            for m in history
+        ]
+        data = await _post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}",
+            {"Content-Type": "application/json"},
+            {
+                "system_instruction": {"parts": [{"text": AI_SYSTEM_PROMPT}]},
+                "contents": contents,
+                "generationConfig": {"temperature": 0.9, "maxOutputTokens": 120},
+            },
+        )
+        if data:
+            candidates = data.get("candidates") or []
+            if candidates:
+                parts = candidates[0].get("content", {}).get("parts") or []
+                if parts and parts[0].get("text"):
+                    reply = parts[0]["text"].strip()
+
+    elif OPENAI_API_KEY:
+        messages = [{"role": "system", "content": AI_SYSTEM_PROMPT}, *history]
+        data = await _post(
+            f"{OPENAI_BASE_URL}/chat/completions",
+            {"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"},
+            {"model": AI_MODEL, "messages": messages, "temperature": 0.9, "max_tokens": 120},
+        )
+        if data:
+            choices = data.get("choices") or []
+            if choices:
+                content = choices[0].get("message", {}).get("content")
+                if content:
+                    reply = content.strip()
+
+    if not reply:
+        reply = pick_girlfriend_reply(text_body, sender)
+
+    history.append({"role": "assistant", "content": reply})
+    if len(history) > 12:
+        history[:] = history[-12:]
+    return reply
+
+
+async def send_human_reply(
+    phone_id: str,
+    to_number: str,
+    user_text: str,
+    message_id: str = "",
+) -> None:
     if message_id:
         await mark_message_read(phone_id, message_id)
+    reply_text = await generate_ai_reply(user_text, to_number)
     delay = compute_typing_delay(reply_text)
     if delay > 0:
         await asyncio.sleep(delay)
@@ -667,10 +757,9 @@ async def webhook(request: Request):
                         asyncio.create_task(initiate_outbound_call(phone_id, sender))
                         statuses.append("calling_user")
                     elif CHATBOT_ENABLED and text_body:
-                        reply_text = pick_girlfriend_reply(text_body, sender)
                         msg_id = str(msg.get("id", ""))
-                        logger.info("Sending girlfriend reply to %s", sender)
-                        asyncio.create_task(send_human_reply(phone_id, sender, reply_text, msg_id))
+                        logger.info("Generating girlfriend reply for %s", sender)
+                        asyncio.create_task(send_human_reply(phone_id, sender, text_body, msg_id))
                         statuses.append("chatbot_replied")
                 elif msg_type == "interactive":
                     interactive = msg.get("interactive", {})

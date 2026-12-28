@@ -187,7 +187,10 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
         app_module.outbound_call_meta.clear()
         app_module.CALL_RETRY_DELAY = 0.0
         app_module.TYPING_DELAY_ENABLED = False
+        app_module.GEMINI_API_KEY = ""
+        app_module.OPENAI_API_KEY = ""
         app_module.last_chatbot_reply.clear()
+        app_module.chat_histories.clear()
         app_module.audio_volume = 1.0
         app_module.VERIFY_TOKEN = "test-verify-token"
         app_module.WHATSAPP_TOKEN = "test-wa-token"
@@ -518,15 +521,17 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
             resp = await app_module.webhook(FakeRequest(body_bytes=json.dumps(chat_payload).encode()))
             self.assertEqual(resp, {"status": "chatbot_replied"})
             await asyncio.sleep(0)
-            mock_human.assert_awaited_once()
-            sent_text = mock_human.call_args.args[2]
-            all_pools = (
-                app_module.GREETING_REPLIES
-                + app_module.ACTIVITY_REPLIES
-                + app_module.AFFECTION_REPLIES
-                + app_module.GIRLFRIEND_REPLIES
-            )
-            self.assertIn(sent_text, all_pools)
+            mock_human.assert_awaited_once_with("123456", "918239900206", "hi kya kar rahe ho", "wamid.123")
+
+        # Fallback reply when no AI key is configured
+        fallback = await app_module.generate_ai_reply("hi kya kar rahe ho", "918239900206")
+        all_pools = (
+            app_module.GREETING_REPLIES
+            + app_module.ACTIVITY_REPLIES
+            + app_module.AFFECTION_REPLIES
+            + app_module.GIRLFRIEND_REPLIES
+        )
+        self.assertIn(fallback, all_pools)
 
 
 if __name__ == "__main__":
