@@ -34,24 +34,27 @@ TURN_URL = os.getenv("TURN_URL", "")
 TURN_USERNAME = os.getenv("TURN_USERNAME", "")
 TURN_CREDENTIAL = os.getenv("TURN_CREDENTIAL", "")
 
-# Comma-separated digits with country code, e.g. "919811111111,919822222222" or "*" for all
-_raw_allowed = [n.strip() for n in os.getenv("ALLOWED_NUMBERS", "").split(",") if n.strip()]
-ALLOW_ALL_NUMBERS = "*" in _raw_allowed
+ALLOW_ALL_NUMBERS = os.getenv("ALLOW_ALL_NUMBERS", "").strip().lower() in ("1", "true", "yes")
+RAW_ALLOWED = os.getenv("ALLOWED_NUMBERS", "")
+ALLOW_WILDCARD = "*" in RAW_ALLOWED
+
+# Comma-separated digits with country code, e.g. "919811111111,919822222222" (or "*" for all)
 ALLOWED_NUMBERS = {
     "".join(ch for ch in n if ch.isdigit())
-    for n in _raw_allowed
-    if n != "*" and any(ch.isdigit() for ch in n)
+    for n in RAW_ALLOWED.split(",")
+    if n.strip() and "*" not in n
 }
 
 
 def is_caller_allowed(caller: str) -> bool:
-    if ALLOW_ALL_NUMBERS:
+    if ALLOW_ALL_NUMBERS or ALLOW_WILDCARD:
         return True
     if not caller:
         return False
     if caller in ALLOWED_NUMBERS:
         return True
-    return len(caller) >= 10 and caller[-10:] in ALLOWED_NUMBERS
+    # Allow 10+ digit local number match (e.g. "8239900206" matches "918239900206")
+    return any(len(n) >= 10 and caller.endswith(n) for n in ALLOWED_NUMBERS)
 
 # Keep active RTCPeerConnection instances alive so GC doesn't close them
 active_calls: dict[str, RTCPeerConnection] = {}

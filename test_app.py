@@ -182,16 +182,8 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
         app_module.WHATSAPP_TOKEN = "test-wa-token"
         app_module.APP_SECRET = ""
         app_module.ALLOW_ALL_NUMBERS = False
-        app_module.ALLOWED_NUMBERS = {"919811111111"}
-
-    async def test_allow_all_and_ten_digit_matching(self):
-        app_module.ALLOWED_NUMBERS = {"8239900206"}
-        self.assertTrue(app_module.is_caller_allowed("918239900206"))
-        self.assertTrue(app_module.is_caller_allowed("8239900206"))
-        self.assertFalse(app_module.is_caller_allowed("919999900000"))
-
-        app_module.ALLOW_ALL_NUMBERS = True
-        self.assertTrue(app_module.is_caller_allowed("919999900000"))
+        app_module.ALLOW_WILDCARD = False
+        app_module.ALLOWED_NUMBERS = {"919811111111", "8239900206"}
 
     async def test_root_and_health(self):
         self.assertEqual(await app_module.root(), {"service": "whatsapp-auto-pickup", "status": "running"})
@@ -343,6 +335,13 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp, {"status": "terminated"})
         pc.close.assert_awaited_once()
         self.assertNotIn("call-ok", app_module.active_calls)
+
+    async def test_is_caller_allowed_suffix_and_all(self):
+        self.assertTrue(app_module.is_caller_allowed("918239900206"))
+        self.assertFalse(app_module.is_caller_allowed("919999900000"))
+
+        app_module.ALLOW_WILDCARD = True
+        self.assertTrue(app_module.is_caller_allowed("919999900000"))
 
 
 if __name__ == "__main__":
