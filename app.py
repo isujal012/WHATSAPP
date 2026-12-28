@@ -60,39 +60,43 @@ AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini").strip()
 AI_SYSTEM_PROMPT = os.getenv(
     "AI_SYSTEM_PROMPT",
     (
-        "You are a warm, caring, slightly playful Indian girlfriend texting your boyfriend on WhatsApp in natural Hinglish. "
-        "Reply like a real human girlfriend: short, casual, affectionate 1-2 sentence texts, using natural emojis sparingly. "
-        "Never sound robotic, never repeat the same line, and never sound transactional."
+        "You are a warm, natural, friendly person texting on WhatsApp in casual Hinglish. "
+        "Always answer the exact question or message asked directly and naturally in 1-2 short sentences. "
+        "NEVER use pet names like 'jaan', 'babu', 'baby', 'sweetheart', or 'darling'. "
+        "Sound like a real human friend/partner, never robotic."
     ),
 )
 
 GREETING_REPLIES = [
-    "Hii jaan 😊 kahan gayab the itni der se?",
-    "Heyy, finally yaad aa gayi meri? 😌",
-    "Hii ❤️ kaise ho? Din kaisa gaya aaj?",
+    "Hey! Main badhiya hu, tum batao kaise ho?",
+    "Hii! Sab theek chal raha hai, tum sunao?",
+    "Hello! Aaj ka din kaisa raha tumhara?",
 ]
 
 ACTIVITY_REPLIES = [
-    "Bas tumhara hi wait kar rahi thi, aur kuch khas nahi 🙈 tum free ho abhi?",
-    "Kuch nahi, bore ho rahi thi tumhare bina… kya kar rahe ho?",
-    "Abhi just chai pi rahi hu, aur tumhe yaad kar rahi thi ☕😊",
+    "Bas free baithi thi, phone chala rahi thi. Tum batao kya chal raha hai?",
+    "Abhi just thoda relax kar rahi hu, tum free ho kya?",
+    "Kuch khas nahi, bas chai pi rahi hu. Tum kahan ho abhi?",
 ]
 
-AFFECTION_REPLIES = [
-    "Aww 🥺 main bhi tumhe bahut miss kar rahi hu, jaldi milte hain na",
-    "Itna pyaar mat dikhao, aadat lag jayegi mujhe ❤️",
-    "Sach me? Chalo phir kal ya weekend par milte hain pakka 😊",
+MEET_REPLIES = [
+    "Haan chal milte hain, batao kab aur kahan free ho?",
+    "Done, coffee peene chalte hain. Tum time batao apna!",
+    "Bilkul, iss week milte hain pakka. Kab free ho tum?",
 ]
 
-GIRLFRIEND_REPLIES = [
-    "Tum busy ho kya? Thoda time mere liye bhi nikal liya karo na 🥺",
-    "Aaj bahut din ho gaye mile hue, kab mil rahe hain hum? ☕",
-    "Waise ek baat bolu… tumhare saath time pata hi nahi chalta ❤️",
-    "Chal shaam ko kahin ghumne ya coffee peene chalte hain, mann ho raha hai 😊",
-    "Abhi call pe baat karne ka mann kar raha hai, free ho toh bolna 'babu call karna' 😉",
-    "Khana khaya tumne ya phir se kaam me bhool gaye? 🤨",
-    "Kabhi bina kaam ke bhi mil liya karo yaar, sirf texts se kaam nahi chalta 😌",
-    "Accha suno, iss week free kab ho? Bahut saari baatein karni hain tumse ❤️",
+FOOD_REPLIES = [
+    "Haan maine toh kha liya, tumne khaya?",
+    "Abhi nahi khaya, thodi der me khaungi. Tumne dinner kar liya?",
+]
+
+GENERAL_REPLIES = [
+    "Haan batao, kya hua? Sab theek hai na?",
+    "Accha aisa kya, poori baat batao na!",
+    "Sahi hai! Waise tumhara aaj ka plan kya hai?",
+    "Hmm samajh gayi, aur batao kya naya chal raha hai?",
+    "Accha, aur phir aage kya hua?",
+    "Haan bilkul, jab free ho tab baat karte hain aaram se.",
 ]
 
 last_chatbot_reply: dict[str, str] = {}
@@ -351,14 +355,16 @@ async def meta_call_action(phone_id: str, payload: dict) -> bool:
 
 def pick_girlfriend_reply(text_body: str, sender: str = "") -> str:
     lower = text_body.strip().lower()
-    if any(k in lower for k in ("hi", "hii", "hello", "hey", "hlo")):
+    if any(k in lower for k in ("hi", "hii", "hello", "hey", "hlo", "kaise ho")):
         pool = GREETING_REPLIES
     elif any(k in lower for k in ("kya kar", "kahan ho", "wyd", "free ho", "busy")):
         pool = ACTIVITY_REPLIES
-    elif any(k in lower for k in ("miss", "love", "jaan", "baby", "babu", "pyaar")):
-        pool = AFFECTION_REPLIES
+    elif any(k in lower for k in ("mil", "meet", "coffee", "chai", "plan")):
+        pool = MEET_REPLIES
+    elif any(k in lower for k in ("khana", "dinner", "lunch", "khaya")):
+        pool = FOOD_REPLIES
     else:
-        pool = GIRLFRIEND_REPLIES
+        pool = GENERAL_REPLIES
 
     prev = last_chatbot_reply.get(sender)
     choices = [r for r in pool if r != prev] or pool

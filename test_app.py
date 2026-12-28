@@ -548,10 +548,13 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
         all_pools = (
             app_module.GREETING_REPLIES
             + app_module.ACTIVITY_REPLIES
-            + app_module.AFFECTION_REPLIES
-            + app_module.GIRLFRIEND_REPLIES
+            + app_module.MEET_REPLIES
+            + app_module.FOOD_REPLIES
+            + app_module.GENERAL_REPLIES
         )
         self.assertIn(fallback, all_pools)
+        self.assertNotIn("jaan", fallback.lower())
+        self.assertNotIn("babu", fallback.lower())
 
 
 if __name__ == "__main__":
