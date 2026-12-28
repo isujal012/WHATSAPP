@@ -7,6 +7,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 
+import av
 import httpx
 import numpy as np
 from av import AudioFrame
@@ -33,6 +34,8 @@ STUN_URL = os.getenv("STUN_URL", "stun:stun.l.google.com:19302")
 TURN_URL = os.getenv("TURN_URL", "")
 TURN_USERNAME = os.getenv("TURN_USERNAME", "")
 TURN_CREDENTIAL = os.getenv("TURN_CREDENTIAL", "")
+AUDIO_URL = os.getenv("AUDIO_URL", "").strip()
+AUDIO_FILE = os.getenv("AUDIO_FILE", "song.mp3").strip()
 
 ALLOW_ALL_NUMBERS = os.getenv("ALLOW_ALL_NUMBERS", "").strip().lower() in ("1", "true", "yes")
 RAW_ALLOWED = os.getenv("ALLOWED_NUMBERS", "")
@@ -131,6 +134,100 @@ class SilenceTrack(MediaStreamTrack):
         return frame
 
 
+class AudioFileTrack(MediaStreamTrack):
+    """Loops an audio file or URL as 48kHz mono s16 frames for WebRTC."""
+
+    kind = "audio"
+
+    def __init__(self, source: str) -> None:
+        super().__init__()
+        self._source = source
+        self._sample_rate = 48000
+        self._samples = 960  # 20ms frame at 48kHz
+        self._pts = 0
+        self._start = time.time()
+        self._container = None
+        self._packet_iter = None
+        self._resampler = av.AudioResampler(format="s16", layout="mono", rate=self._sample_rate)
+        self._fifo = av.AudioFifo()
+        self._open_source()
+
+    def _open_source(self) -> None:
+        if self._container is not None:
+            try:
+                self._container.close()
+            except Exception:
+                pass
+        self._container = av.open(self._source)
+        audio_stream = next((s for s in self._container.streams if s.type == "audio"), None)
+        if audio_stream is None:
+            raise ValueError(f"No audio stream found in {self._source}")
+        self._packet_iter = self._container.demux(audio_stream)
+
+    def _next_audio_frame(self) -> AudioFrame:
+        while self._fifo.samples < self._samples:
+            try:
+                packet = next(self._packet_iter)
+                for decoded in packet.decode():
+                    for resampled in self._resampler.resample(decoded):
+                        self._fifo.write(resampled)
+            except StopIteration:
+                # Loop from the beginning when the track ends
+                self._open_source()
+                break
+
+        frame = self._fifo.read(self._samples)
+        if frame is None:
+            frame = AudioFrame.from_ndarray(
+                np.zeros((1, self._samples), dtype=np.int16),
+                format="s16",
+                layout="mono",
+            )
+        return frame
+
+    async def recv(self) -> AudioFrame:
+        target = self._start + (self._pts / self._sample_rate)
+        delay = target - time.time()
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+        try:
+            frame = self._next_audio_frame()
+        except Exception as exc:
+            logger.warning("Audio decode error (%s); sending silence frame", exc)
+            frame = AudioFrame.from_ndarray(
+                np.zeros((1, self._samples), dtype=np.int16),
+                format="s16",
+                layout="mono",
+            )
+
+        frame.sample_rate = self._sample_rate
+        frame.pts = self._pts
+        frame.time_base = fractions.Fraction(1, self._sample_rate)
+        self._pts += self._samples
+        return frame
+
+    def stop(self) -> None:
+        super().stop()
+        if self._container is not None:
+            try:
+                self._container.close()
+            except Exception:
+                pass
+            self._container = None
+
+
+def create_audio_track() -> MediaStreamTrack:
+    source = AUDIO_URL or (AUDIO_FILE if AUDIO_FILE and os.path.exists(AUDIO_FILE) else "")
+    if source:
+        try:
+            logger.info("Using AudioFileTrack source=%s", source)
+            return AudioFileTrack(source)
+        except Exception as exc:
+            logger.warning("Failed to open audio source %s (%s); falling back to silence", source, exc)
+    return SilenceTrack()
+
+
 def verify_signature(body: bytes, signature_header: str | None) -> bool:
     if not APP_SECRET:
         return True
@@ -198,7 +295,7 @@ async def handle_accept(call_id: str, phone_id: str, sdp_offer: str) -> None:
     try:
         await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp_offer, type="offer"))
         # Add audio track BEFORE generating the SDP answer
-        pc.addTrack(SilenceTrack())
+        pc.addTrack(create_audio_track())
 
         answer = await pc.createAnswer()
         await pc.setLocalDescription(answer)

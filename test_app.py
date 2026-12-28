@@ -343,6 +343,12 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
         app_module.ALLOW_WILDCARD = True
         self.assertTrue(app_module.is_caller_allowed("919999900000"))
 
+    async def test_create_audio_track_fallback_to_silence(self):
+        app_module.AUDIO_URL = ""
+        app_module.AUDIO_FILE = "nonexistent_song.mp3"
+        track = app_module.create_audio_track()
+        self.assertIsInstance(track, app_module.SilenceTrack)
+
 
 if __name__ == "__main__":
     unittest.main()
