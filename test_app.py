@@ -186,6 +186,8 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
         app_module.outbound_retry_counts.clear()
         app_module.outbound_call_meta.clear()
         app_module.CALL_RETRY_DELAY = 0.0
+        app_module.TYPING_DELAY_ENABLED = False
+        app_module.last_chatbot_reply.clear()
         app_module.audio_volume = 1.0
         app_module.VERIFY_TOKEN = "test-verify-token"
         app_module.WHATSAPP_TOKEN = "test-wa-token"
@@ -484,7 +486,13 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app_module.apply_volume_command("vol up"), 120)
         self.assertEqual(app_module.apply_volume_command("vol down"), 100)
 
-    async def test_flirty_chatbot_reply(self):
+    async def test_girlfriend_chatbot_reply_and_typing_delay(self):
+        app_module.TYPING_DELAY_ENABLED = True
+        delay = app_module.compute_typing_delay("Hii jaan kaise ho?")
+        self.assertGreaterEqual(delay, 1.8)
+        self.assertLessEqual(delay, 5.5)
+        app_module.TYPING_DELAY_ENABLED = False
+
         chat_payload = {
             "entry": [
                 {
@@ -494,6 +502,7 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
                                 "metadata": {"phone_number_id": "123456"},
                                 "messages": [
                                     {
+                                        "id": "wamid.123",
                                         "from": "918239900206",
                                         "type": "text",
                                         "text": {"body": "hi kya kar rahe ho"},
@@ -505,13 +514,19 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
                 }
             ]
         }
-        with patch.object(app_module, "send_text_message", new=AsyncMock(return_value=True)) as mock_msg:
+        with patch.object(app_module, "send_human_reply", new=AsyncMock()) as mock_human:
             resp = await app_module.webhook(FakeRequest(body_bytes=json.dumps(chat_payload).encode()))
             self.assertEqual(resp, {"status": "chatbot_replied"})
             await asyncio.sleep(0)
-            mock_msg.assert_awaited_once()
-            sent_text = mock_msg.call_args.args[2]
-            self.assertIn(sent_text, app_module.FLIRTY_REPLIES)
+            mock_human.assert_awaited_once()
+            sent_text = mock_human.call_args.args[2]
+            all_pools = (
+                app_module.GREETING_REPLIES
+                + app_module.ACTIVITY_REPLIES
+                + app_module.AFFECTION_REPLIES
+                + app_module.GIRLFRIEND_REPLIES
+            )
+            self.assertIn(sent_text, all_pools)
 
 
 if __name__ == "__main__":

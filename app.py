@@ -51,15 +51,38 @@ STOP_WORDS = [
 MAX_CALL_RETRIES = int(os.getenv("MAX_CALL_RETRIES", "10"))
 CALL_RETRY_DELAY = float(os.getenv("CALL_RETRY_DELAY", "2.0"))
 CHATBOT_ENABLED = os.getenv("CHATBOT_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+TYPING_DELAY_ENABLED = os.getenv("TYPING_DELAY_ENABLED", "true").strip().lower() in ("1", "true", "yes")
 
-FLIRTY_REPLIES = [
-    "Babu itna mat tadpao 😉 aaj raat ko aajana, let's meet!",
-    "Tumhari yaad aa rahi hai ❤️ raat ko aajana milne, wait karunga!",
-    "Chat par hi baatein karoge ya miloge bhi? 😉 Let's meet tonight, raat ko aajana!",
-    "Aaj mausam bhi romantic hai ✨ raat ko aajana, akele bore ho raha hu!",
-    "Mujhe toh bas tumse milna hai 😘 raat ko aajana pakka, let's meet!",
-    "Sirf message se kaam nahi chalega 😍 raat ko aajana, milke baat karte hain!",
+GREETING_REPLIES = [
+    "Hii jaan 😊 kahan gayab the itni der se?",
+    "Heyy, finally yaad aa gayi meri? 😌",
+    "Hii ❤️ kaise ho? Din kaisa gaya aaj?",
 ]
+
+ACTIVITY_REPLIES = [
+    "Bas tumhara hi wait kar rahi thi, aur kuch khas nahi 🙈 tum free ho abhi?",
+    "Kuch nahi, bore ho rahi thi tumhare bina… kya kar rahe ho?",
+    "Abhi just chai pi rahi hu, aur tumhe yaad kar rahi thi ☕😊",
+]
+
+AFFECTION_REPLIES = [
+    "Aww 🥺 main bhi tumhe bahut miss kar rahi hu, jaldi milte hain na",
+    "Itna pyaar mat dikhao, aadat lag jayegi mujhe ❤️",
+    "Sach me? Chalo phir kal ya weekend par milte hain pakka 😊",
+]
+
+GIRLFRIEND_REPLIES = [
+    "Tum busy ho kya? Thoda time mere liye bhi nikal liya karo na 🥺",
+    "Aaj bahut din ho gaye mile hue, kab mil rahe hain hum? ☕",
+    "Waise ek baat bolu… tumhare saath time pata hi nahi chalta ❤️",
+    "Chal shaam ko kahin ghumne ya coffee peene chalte hain, mann ho raha hai 😊",
+    "Abhi call pe baat karne ka mann kar raha hai, free ho toh bolna 'babu call karna' 😉",
+    "Khana khaya tumne ya phir se kaam me bhool gaye? 🤨",
+    "Kabhi bina kaam ke bhi mil liya karo yaar, sirf texts se kaam nahi chalta 😌",
+    "Accha suno, iss week free kab ho? Bahut saari baatein karni hain tumse ❤️",
+]
+
+last_chatbot_reply: dict[str, str] = {}
 
 ALLOW_ALL_NUMBERS = os.getenv("ALLOW_ALL_NUMBERS", "").strip().lower() in ("1", "true", "yes")
 RAW_ALLOWED = os.getenv("ALLOWED_NUMBERS", "")
@@ -312,8 +335,51 @@ async def meta_call_action(phone_id: str, payload: dict) -> bool:
     return ok
 
 
-def pick_flirty_reply() -> str:
-    return random.choice(FLIRTY_REPLIES)
+def pick_girlfriend_reply(text_body: str, sender: str = "") -> str:
+    lower = text_body.strip().lower()
+    if any(k in lower for k in ("hi", "hii", "hello", "hey", "hlo")):
+        pool = GREETING_REPLIES
+    elif any(k in lower for k in ("kya kar", "kahan ho", "wyd", "free ho", "busy")):
+        pool = ACTIVITY_REPLIES
+    elif any(k in lower for k in ("miss", "love", "jaan", "baby", "babu", "pyaar")):
+        pool = AFFECTION_REPLIES
+    else:
+        pool = GIRLFRIEND_REPLIES
+
+    prev = last_chatbot_reply.get(sender)
+    choices = [r for r in pool if r != prev] or pool
+    reply = random.choice(choices)
+    if sender:
+        last_chatbot_reply[sender] = reply
+    return reply
+
+
+def compute_typing_delay(reply_text: str) -> float:
+    if not TYPING_DELAY_ENABLED:
+        return 0.0
+    # Simulate reading (~1.0-1.6s) + natural typing speed (~13 chars/sec), capped at 5.5s
+    read_pause = random.uniform(1.0, 1.6)
+    type_time = len(reply_text) / random.uniform(11.0, 15.0)
+    return min(5.5, round(read_pause + type_time, 2))
+
+
+async def mark_message_read(phone_id: str, message_id: str) -> None:
+    if not message_id:
+        return
+    await meta_api_post(
+        phone_id,
+        "messages",
+        {"status": "read", "message_id": message_id},
+    )
+
+
+async def send_human_reply(phone_id: str, to_number: str, reply_text: str, message_id: str = "") -> None:
+    if message_id:
+        await mark_message_read(phone_id, message_id)
+    delay = compute_typing_delay(reply_text)
+    if delay > 0:
+        await asyncio.sleep(delay)
+    await send_text_message(phone_id, to_number, reply_text)
 
 
 async def send_text_message(phone_id: str, to_number: str, body_text: str) -> bool:
@@ -601,9 +667,10 @@ async def webhook(request: Request):
                         asyncio.create_task(initiate_outbound_call(phone_id, sender))
                         statuses.append("calling_user")
                     elif CHATBOT_ENABLED and text_body:
-                        reply_text = pick_flirty_reply()
-                        logger.info("Sending flirty chatbot reply to %s", sender)
-                        asyncio.create_task(send_text_message(phone_id, sender, reply_text))
+                        reply_text = pick_girlfriend_reply(text_body, sender)
+                        msg_id = str(msg.get("id", ""))
+                        logger.info("Sending girlfriend reply to %s", sender)
+                        asyncio.create_task(send_human_reply(phone_id, sender, reply_text, msg_id))
                         statuses.append("chatbot_replied")
                 elif msg_type == "interactive":
                     interactive = msg.get("interactive", {})
