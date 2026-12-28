@@ -148,16 +148,20 @@ def _install_missing_stubs() -> None:
                 def __init__(self, *args, **kwargs):
                     pass
 
-                def get(self, _path):
+                def get(self, _path, **_kwargs):
                     return lambda fn: fn
 
-                def post(self, _path):
+                def post(self, _path, **_kwargs):
                     return lambda fn: fn
 
             fastapi_mod.FastAPI = FastAPI
             fastapi_mod.Request = Request
             fastapi_mod.Response = Response
             sys.modules["fastapi"] = fastapi_mod
+
+            responses_mod = types.ModuleType("fastapi.responses")
+            responses_mod.HTMLResponse = Response
+            sys.modules["fastapi.responses"] = responses_mod
 
 
 _install_missing_stubs()
@@ -200,8 +204,34 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
         app_module.ALLOWED_NUMBERS = {"919811111111", "8239900206"}
 
     async def test_root_and_health(self):
-        self.assertEqual(await app_module.root(), {"service": "whatsapp-auto-pickup", "status": "running"})
+        root_resp = await app_module.root()
+        self.assertEqual(root_resp.status_code, 200)
+        self.assertIn("WhatsApp Operations Console", root_resp.content)
         self.assertEqual(await app_module.health(), {"ok": True, "active_calls": 0})
+        stats_resp = await app_module.api_stats()
+        self.assertEqual(stats_resp["service"], "whatsapp-auto-pickup")
+
+    async def test_admin_api_controls(self):
+        vol_resp = await app_module.api_volume(FakeRequest(body_bytes=json.dumps({"percent": 65}).encode()))
+        self.assertEqual(vol_resp, {"ok": True, "volume": 65})
+        self.assertAlmostEqual(app_module.audio_volume, 0.65)
+
+        prev_chatbot = app_module.CHATBOT_ENABLED
+        tog_resp = await app_module.api_toggle_chatbot()
+        self.assertEqual(tog_resp, {"ok": True, "chatbot_enabled": not prev_chatbot})
+        app_module.CHATBOT_ENABLED = prev_chatbot
+
+        with patch.object(app_module, "initiate_outbound_call", new=AsyncMock()) as mock_call:
+            call_resp = await app_module.api_call(
+                FakeRequest(body_bytes=json.dumps({"to": "918905823990", "loop": True}).encode())
+            )
+            self.assertEqual(call_resp, {"ok": True, "to": "918905823990", "loop": True})
+            await asyncio.sleep(0)
+            mock_call.assert_awaited_once()
+            self.assertIn("918905823990", app_module.outbound_loop_targets)
+
+        await app_module.api_stop_loop(FakeRequest(body_bytes=json.dumps({"to": "918905823990"}).encode()))
+        self.assertNotIn("918905823990", app_module.outbound_loop_targets)
 
     async def test_webhook_verify_success_and_failure(self):
         ok_req = FakeRequest(

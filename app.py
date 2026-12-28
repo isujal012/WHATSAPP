@@ -20,6 +20,7 @@ from aiortc import (
     RTCSessionDescription,
 )
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import HTMLResponse
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -101,6 +102,45 @@ GENERAL_REPLIES = [
 
 last_chatbot_reply: dict[str, str] = {}
 chat_histories: dict[str, list[dict[str, str]]] = {}
+chat_logs: dict[str, list[dict[str, str]]] = {}
+recent_calls: list[dict[str, str]] = []
+stats = {
+    "calls_inbound": 0,
+    "calls_outbound": 0,
+    "calls_rejected": 0,
+    "messages_in": 0,
+    "messages_out": 0,
+}
+
+
+def log_chat_message(number: str, direction: str, text: str) -> None:
+    if not number:
+        return
+    entries = chat_logs.setdefault(number, [])
+    entries.append(
+        {
+            "direction": direction,
+            "text": text,
+            "time": time.strftime("%H:%M:%S"),
+        }
+    )
+    if len(entries) > 50:
+        entries[:] = entries[-50:]
+
+
+def log_call_event(number: str, direction: str, status: str, call_id: str = "") -> None:
+    recent_calls.insert(
+        0,
+        {
+            "time": time.strftime("%H:%M:%S"),
+            "number": number,
+            "direction": direction,
+            "status": status,
+            "call_id": call_id,
+        },
+    )
+    if len(recent_calls) > 25:
+        del recent_calls[25:]
 
 ALLOW_ALL_NUMBERS = os.getenv("ALLOW_ALL_NUMBERS", "").strip().lower() in ("1", "true", "yes")
 RAW_ALLOWED = os.getenv("ALLOWED_NUMBERS", "")
@@ -489,6 +529,9 @@ async def send_text_message(phone_id: str, to_number: str, body_text: str) -> bo
             "text": {"body": body_text},
         },
     )
+    if ok:
+        stats["messages_out"] += 1
+        log_chat_message(to_number, "out", body_text)
     return ok
 
 
@@ -579,6 +622,8 @@ async def initiate_outbound_call(phone_id: str, to_number: str) -> None:
             call_id = extracted_id
             active_calls[call_id] = pc
             outbound_call_meta[call_id] = (to_number, phone_id, time.time(), False)
+            stats["calls_outbound"] += 1
+            log_call_event(to_number, "outbound", "initiated", call_id)
             logger.info("Outbound call %s initiated to %s", call_id, to_number)
         else:
             logger.warning("Outbound call succeeded without call_id: %s", data)
@@ -689,9 +734,440 @@ async def handle_accept(call_id: str, phone_id: str, sdp_offer: str) -> None:
         await cleanup_call(call_id)
 
 
-@app.get("/")
+ADMIN_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WhatsApp Operations Console</title>
+  <style>
+    :root {
+      --bg: #f3f5f7;
+      --card: #ffffff;
+      --border: #d8dee4;
+      --text: #1f2328;
+      --muted: #656d76;
+      --brand: #075e54;
+      --brand-hover: #064e46;
+      --danger: #cf222e;
+      --danger-hover: #a40e26;
+      --in-bubble: #ffffff;
+      --out-bubble: #dcf8c6;
+      --chat-bg: #efeae2;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.4;
+    }
+    header {
+      background: var(--brand);
+      color: #fff;
+      padding: 14px 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid #054740;
+    }
+    header h1 { margin: 0; font-size: 18px; font-weight: 600; }
+    .badge {
+      background: rgba(255,255,255,0.16);
+      padding: 4px 10px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    main { max-width: 1180px; margin: 18px auto; padding: 0 16px; }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 14px;
+    }
+    .stat-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
+    .stat-val { font-size: 26px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .layout {
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 16px;
+      align-items: start;
+    }
+    @media (max-width: 860px) { .layout { grid-template-columns: 1fr; } }
+    h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+    input[type="text"] {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      font-size: 14px;
+      margin-bottom: 10px;
+    }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    button {
+      border: 1px solid var(--border);
+      background: #f6f8fa;
+      color: var(--text);
+      padding: 7px 12px;
+      border-radius: 4px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: #eaeef2; }
+    button.primary { background: var(--brand); color: #fff; border-color: var(--brand); }
+    button.primary:hover { background: var(--brand-hover); }
+    button.danger { background: var(--danger); color: #fff; border-color: var(--danger); }
+    button.danger:hover { background: var(--danger-hover); }
+    .contact-list { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+    .contact-pill {
+      padding: 4px 9px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      font-size: 12px;
+      cursor: pointer;
+      background: #f6f8fa;
+    }
+    .contact-pill.active { background: var(--brand); color: #fff; border-color: var(--brand); }
+    .chat-box {
+      background: var(--chat-bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      height: 360px;
+      overflow-y: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .msg {
+      max-width: 78%;
+      padding: 7px 10px;
+      border-radius: 6px;
+      font-size: 13px;
+      box-shadow: 0 1px 1px rgba(0,0,0,0.08);
+    }
+    .msg.in { align-self: flex-start; background: var(--in-bubble); }
+    .msg.out { align-self: flex-end; background: var(--out-bubble); }
+    .msg-time { font-size: 10px; color: var(--muted); margin-top: 3px; text-align: right; }
+    .send-row { display: flex; gap: 8px; }
+    .send-row input { margin-bottom: 0; flex: 1; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    .status-note { font-size: 12px; color: var(--muted); min-height: 18px; margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>WhatsApp Operations Console</h1>
+    <span class="badge" id="hdrStatus">Online</span>
+  </header>
+  <main>
+    <div class="stats-grid">
+      <div class="card"><div class="stat-label">Total Calls</div><div class="stat-val" id="statCalls">0</div></div>
+      <div class="card"><div class="stat-label">Active Calls</div><div class="stat-val" id="statActive">0</div></div>
+      <div class="card"><div class="stat-label">Msgs Received</div><div class="stat-val" id="statMsgIn">0</div></div>
+      <div class="card"><div class="stat-label">Msgs Sent</div><div class="stat-val" id="statMsgOut">0</div></div>
+      <div class="card"><div class="stat-label">Song Volume</div><div class="stat-val" id="statVol">100%</div></div>
+    </div>
+
+    <div class="layout">
+      <div>
+        <div class="card" style="margin-bottom: 16px;">
+          <h2>Call &amp; Command Controls</h2>
+          <label for="targetNumber">Target Phone Number (with country code)</label>
+          <input type="text" id="targetNumber" placeholder="918905823990" />
+          <div class="btn-row">
+            <button class="primary" onclick="startCall(false)">Call Once</button>
+            <button class="primary" onclick="startCall(true)">Call Loop</button>
+            <button onclick="stopLoop()">Stop Loop</button>
+            <button class="danger" onclick="hangupAll()">Hangup Active</button>
+          </div>
+          <label>Audio Volume</label>
+          <div class="btn-row">
+            <button onclick="setVolume(0)">Mute</button>
+            <button onclick="setVolume(50)">50%</button>
+            <button onclick="setVolume(100)">100%</button>
+            <button onclick="adjustVolume(-20)">-20%</button>
+            <button onclick="adjustVolume(20)">+20%</button>
+          </div>
+          <label>Auto-Reply Chatbot</label>
+          <div class="btn-row">
+            <button id="btnChatbot" onclick="toggleChatbot()">Chatbot: ON</button>
+          </div>
+          <div class="status-note" id="cmdStatus"></div>
+        </div>
+
+        <div class="card">
+          <h2>Recent Call Log</h2>
+          <table>
+            <thead><tr><th>Time</th><th>Number</th><th>Dir</th><th>Status</th></tr></thead>
+            <tbody id="callTable"><tr><td colspan="4" style="color:var(--muted)">No calls yet</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Live Chats</h2>
+        <div class="contact-list" id="contactList"></div>
+        <div class="chat-box" id="chatBox">
+          <div style="color:var(--muted); font-size:13px;">Waiting for messages...</div>
+        </div>
+        <div class="send-row">
+          <input type="text" id="msgInput" placeholder="Type a WhatsApp reply..." onkeydown="if(event.key==='Enter') sendMsg()" />
+          <button class="primary" onclick="sendMsg()">Send</button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    let selectedContact = "";
+    let currentVol = 100;
+
+    function setNote(msg) {
+      document.getElementById("cmdStatus").textContent = msg;
+    }
+
+    async function postJson(url, body) {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {})
+      });
+      return res.json();
+    }
+
+    async function startCall(loop) {
+      const to = (document.getElementById("targetNumber").value || selectedContact).trim();
+      if (!to) return setNote("Enter a target number first.");
+      const res = await postJson("/api/call", { to, loop });
+      setNote(res.ok ? (loop ? "Call loop started for " + to : "Calling " + to) : (res.error || "Failed"));
+      refresh();
+    }
+
+    async function stopLoop() {
+      const to = (document.getElementById("targetNumber").value || selectedContact).trim();
+      const res = await postJson("/api/stop-loop", { to });
+      setNote(res.ok ? "Loop stopped." : (res.error || "Failed"));
+      refresh();
+    }
+
+    async function hangupAll() {
+      const res = await postJson("/api/hangup", {});
+      setNote("Closed " + (res.closed || 0) + " active call(s).");
+      refresh();
+    }
+
+    async function setVolume(pct) {
+      const res = await postJson("/api/volume", { percent: pct });
+      if (res.ok) setNote("Volume set to " + res.volume + "%");
+      refresh();
+    }
+
+    async function adjustVolume(delta) {
+      return setVolume(Math.max(0, Math.min(200, currentVol + delta)));
+    }
+
+    async function toggleChatbot() {
+      const res = await postJson("/api/toggle-chatbot", {});
+      setNote("Chatbot is now " + (res.chatbot_enabled ? "ON" : "OFF"));
+      refresh();
+    }
+
+    async function sendMsg() {
+      const to = (document.getElementById("targetNumber").value || selectedContact).trim();
+      const input = document.getElementById("msgInput");
+      const text = input.value.trim();
+      if (!to || !text) return setNote("Select/enter a number and message.");
+      input.value = "";
+      const res = await postJson("/api/send-message", { to, text });
+      setNote(res.ok ? "Sent to " + to : (res.error || "Send failed"));
+      refresh();
+    }
+
+    function selectContact(num) {
+      selectedContact = num;
+      document.getElementById("targetNumber").value = num;
+      refresh();
+    }
+
+    async function refresh() {
+      try {
+        const res = await fetch("/api/stats");
+        const data = await res.json();
+        const totalCalls = (data.stats.calls_inbound || 0) + (data.stats.calls_outbound || 0);
+        document.getElementById("statCalls").textContent = totalCalls;
+        document.getElementById("statActive").textContent = data.active_calls;
+        document.getElementById("statMsgIn").textContent = data.stats.messages_in || 0;
+        document.getElementById("statMsgOut").textContent = data.stats.messages_out || 0;
+        currentVol = data.volume_percent;
+        document.getElementById("statVol").textContent = currentVol + "%";
+        document.getElementById("btnChatbot").textContent = "Chatbot: " + (data.chatbot_enabled ? "ON" : "OFF");
+        document.getElementById("hdrStatus").textContent = "Audio: " + data.audio_source;
+
+        const contacts = Object.keys(data.chats || {});
+        if (!selectedContact && contacts.length) {
+          selectedContact = contacts[0];
+          if (!document.getElementById("targetNumber").value) {
+            document.getElementById("targetNumber").value = selectedContact;
+          }
+        }
+        const cl = document.getElementById("contactList");
+        cl.innerHTML = "";
+        contacts.forEach(num => {
+          const b = document.createElement("span");
+          b.className = "contact-pill" + (num === selectedContact ? " active" : "");
+          b.textContent = num;
+          b.onclick = () => selectContact(num);
+          cl.appendChild(b);
+        });
+
+        const box = document.getElementById("chatBox");
+        const msgs = (data.chats && data.chats[selectedContact]) || [];
+        if (!msgs.length) {
+          box.innerHTML = '<div style="color:var(--muted); font-size:13px;">No messages for this contact yet.</div>';
+        } else {
+          box.innerHTML = "";
+          msgs.forEach(m => {
+            const d = document.createElement("div");
+            d.className = "msg " + (m.direction === "out" ? "out" : "in");
+            const txt = document.createElement("div");
+            txt.textContent = m.text;
+            const tm = document.createElement("div");
+            tm.className = "msg-time";
+            tm.textContent = m.time || "";
+            d.appendChild(txt);
+            d.appendChild(tm);
+            box.appendChild(d);
+          });
+          box.scrollTop = box.scrollHeight;
+        }
+
+        const tb = document.getElementById("callTable");
+        const calls = data.recent_calls || [];
+        if (!calls.length) {
+          tb.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">No calls yet</td></tr>';
+        } else {
+          tb.innerHTML = "";
+          calls.forEach(c => {
+            const tr = document.createElement("tr");
+            [c.time, c.number, c.direction, c.status].forEach(val => {
+              const td = document.createElement("td");
+              td.textContent = val || "";
+              tr.appendChild(td);
+            });
+            tb.appendChild(tr);
+          });
+        }
+      } catch (e) {}
+    }
+
+    refresh();
+    setInterval(refresh, 3000);
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/", response_class=HTMLResponse)
 async def root():
-    return {"service": "whatsapp-auto-pickup", "status": "running"}
+    return HTMLResponse(content=ADMIN_HTML)
+
+
+@app.get("/api/stats")
+async def api_stats():
+    audio_src = AUDIO_URL or (AUDIO_FILE if AUDIO_FILE and os.path.exists(AUDIO_FILE) else "Silence")
+    return {
+        "service": "whatsapp-auto-pickup",
+        "active_calls": len(active_calls),
+        "stats": stats,
+        "volume_percent": round(audio_volume * 100),
+        "chatbot_enabled": CHATBOT_ENABLED,
+        "audio_source": audio_src,
+        "loop_targets": list(outbound_loop_targets.keys()),
+        "chats": chat_logs,
+        "recent_calls": recent_calls,
+    }
+
+
+@app.post("/api/call")
+async def api_call(request: Request):
+    body = await request.json()
+    to_number = "".join(ch for ch in str(body.get("to", "")) if ch.isdigit())
+    loop = bool(body.get("loop", False))
+    phone_id = os.getenv("PHONE_NUMBER_ID", "1508251375704547")
+    if not to_number:
+        return {"ok": False, "error": "Missing target phone number"}
+    if loop:
+        outbound_loop_targets[to_number] = phone_id
+        outbound_retry_counts[to_number] = 0
+    else:
+        outbound_loop_targets.pop(to_number, None)
+    asyncio.create_task(initiate_outbound_call(phone_id, to_number))
+    return {"ok": True, "to": to_number, "loop": loop}
+
+
+@app.post("/api/stop-loop")
+async def api_stop_loop(request: Request):
+    body = await request.json()
+    to_number = "".join(ch for ch in str(body.get("to", "")) if ch.isdigit())
+    if to_number:
+        outbound_loop_targets.pop(to_number, None)
+        outbound_retry_counts.pop(to_number, None)
+    else:
+        outbound_loop_targets.clear()
+        outbound_retry_counts.clear()
+    return {"ok": True}
+
+
+@app.post("/api/hangup")
+async def api_hangup():
+    closed = 0
+    for cid in list(active_calls.keys()):
+        await cleanup_call(cid)
+        closed += 1
+    return {"ok": True, "closed": closed}
+
+
+@app.post("/api/volume")
+async def api_volume(request: Request):
+    global audio_volume
+    body = await request.json()
+    pct = max(0, min(200, int(body.get("percent", 100))))
+    audio_volume = pct / 100.0
+    return {"ok": True, "volume": pct}
+
+
+@app.post("/api/toggle-chatbot")
+async def api_toggle_chatbot():
+    global CHATBOT_ENABLED
+    CHATBOT_ENABLED = not CHATBOT_ENABLED
+    return {"ok": True, "chatbot_enabled": CHATBOT_ENABLED}
+
+
+@app.post("/api/send-message")
+async def api_send_message(request: Request):
+    body = await request.json()
+    to_number = "".join(ch for ch in str(body.get("to", "")) if ch.isdigit())
+    text = str(body.get("text", "")).strip()
+    phone_id = os.getenv("PHONE_NUMBER_ID", "1508251375704547")
+    if not to_number or not text:
+        return {"ok": False, "error": "Missing number or text"}
+    ok = await send_text_message(phone_id, to_number, text)
+    return {"ok": ok}
 
 
 @app.get("/health")
@@ -744,7 +1220,10 @@ async def webhook(request: Request):
 
                 msg_type = msg.get("type")
                 if msg_type == "text":
-                    text_body = msg.get("text", {}).get("body", "").strip().lower()
+                    raw_text = msg.get("text", {}).get("body", "").strip()
+                    stats["messages_in"] += 1
+                    log_chat_message(sender, "in", raw_text)
+                    text_body = raw_text.lower()
                     new_vol = apply_volume_command(text_body)
                     if new_vol is not None:
                         logger.info("Volume adjusted to %s%% by %s", new_vol, sender)
@@ -796,6 +1275,8 @@ async def webhook(request: Request):
                         asyncio.create_task(handle_outbound_answer(call_id, session.get("sdp", "")))
                         statuses.append("outbound_connected")
                     elif not is_caller_allowed(caller):
+                        stats["calls_rejected"] += 1
+                        log_call_event(caller, "inbound", "rejected", call_id)
                         logger.info("Rejecting unauthorized caller: %s", caller)
                         asyncio.create_task(
                             meta_call_action(
@@ -805,6 +1286,8 @@ async def webhook(request: Request):
                         )
                         statuses.append("rejected")
                     else:
+                        stats["calls_inbound"] += 1
+                        log_call_event(caller, "inbound", "accepted", call_id)
                         logger.info("Accepting allowed caller: %s", caller)
                         sdp_offer = session.get("sdp", "")
                         asyncio.create_task(handle_accept(call_id, phone_id, sdp_offer))
