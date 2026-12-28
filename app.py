@@ -36,6 +36,7 @@ TURN_USERNAME = os.getenv("TURN_USERNAME", "")
 TURN_CREDENTIAL = os.getenv("TURN_CREDENTIAL", "")
 AUDIO_URL = os.getenv("AUDIO_URL", "").strip()
 AUDIO_FILE = os.getenv("AUDIO_FILE", "song.mp3").strip()
+audio_volume = max(0.0, min(2.0, float(os.getenv("AUDIO_VOLUME", "1.0"))))
 WAKE_WORDS = [
     w.strip().lower()
     for w in os.getenv("WAKE_WORDS", "babu call karna").split(",")
@@ -218,6 +219,11 @@ class AudioFileTrack(MediaStreamTrack):
                 layout="mono",
             )
 
+        if audio_volume != 1.0:
+            arr = frame.to_ndarray()
+            scaled = np.clip(arr.astype(np.float32) * audio_volume, -32768, 32767).astype(np.int16)
+            frame = AudioFrame.from_ndarray(scaled, format="s16", layout="mono")
+
         frame.sample_rate = self._sample_rate
         frame.pts = self._pts
         frame.time_base = fractions.Fraction(1, self._sample_rate)
@@ -293,6 +299,47 @@ async def meta_api_post(phone_id: str, endpoint: str, payload: dict) -> tuple[bo
 async def meta_call_action(phone_id: str, payload: dict) -> bool:
     ok, _ = await meta_api_post(phone_id, "calls", payload)
     return ok
+
+
+async def send_text_message(phone_id: str, to_number: str, body_text: str) -> bool:
+    ok, _ = await meta_api_post(
+        phone_id,
+        "messages",
+        {
+            "recipient_type": "individual",
+            "to": to_number,
+            "type": "text",
+            "text": {"body": body_text},
+        },
+    )
+    return ok
+
+
+def apply_volume_command(text_body: str) -> int | None:
+    """Parse chat volume commands and update global audio_volume (returns % or None)."""
+    global audio_volume
+    cleaned = text_body.strip().lower().rstrip("%")
+    if cleaned == "mute":
+        audio_volume = 0.0
+        return 0
+    if cleaned == "unmute":
+        audio_volume = 1.0
+        return 100
+    if cleaned in ("vol up", "volume up", "sound up", "loud", "louder"):
+        audio_volume = min(2.0, round(audio_volume + 0.2, 2))
+        return round(audio_volume * 100)
+    if cleaned in ("vol down", "volume down", "sound down", "low", "quieter"):
+        audio_volume = max(0.0, round(audio_volume - 0.2, 2))
+        return round(audio_volume * 100)
+
+    for prefix in ("volume ", "vol ", "sound ", "awaz "):
+        if cleaned.startswith(prefix):
+            val_str = cleaned[len(prefix) :].strip()
+            if val_str.isdigit():
+                pct = max(0, min(200, int(val_str)))
+                audio_volume = pct / 100.0
+                return pct
+    return None
 
 
 async def send_call_permission_request(phone_id: str, to_number: str) -> bool:
@@ -520,7 +567,14 @@ async def webhook(request: Request):
                 msg_type = msg.get("type")
                 if msg_type == "text":
                     text_body = msg.get("text", {}).get("body", "").strip().lower()
-                    if any(w in text_body for w in STOP_WORDS):
+                    new_vol = apply_volume_command(text_body)
+                    if new_vol is not None:
+                        logger.info("Volume adjusted to %s%% by %s", new_vol, sender)
+                        asyncio.create_task(
+                            send_text_message(phone_id, sender, f"Song volume set to {new_vol}%")
+                        )
+                        statuses.append(f"volume_{new_vol}")
+                    elif any(w in text_body for w in STOP_WORDS):
                         logger.info("Stop word received from %s; stopping call loop", sender)
                         outbound_loop_targets.pop(sender, None)
                         outbound_retry_counts.pop(sender, None)

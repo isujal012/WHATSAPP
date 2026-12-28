@@ -186,6 +186,7 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
         app_module.outbound_retry_counts.clear()
         app_module.outbound_call_meta.clear()
         app_module.CALL_RETRY_DELAY = 0.0
+        app_module.audio_volume = 1.0
         app_module.VERIFY_TOKEN = "test-verify-token"
         app_module.WHATSAPP_TOKEN = "test-wa-token"
         app_module.APP_SECRET = ""
@@ -449,6 +450,39 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
         app_module.active_calls["out-hit-2"] = MagicMock(setRemoteDescription=AsyncMock())
         await app_module.handle_outbound_answer("out-hit-2", "v=0\r\n")
         self.assertNotIn("918239900206", app_module.outbound_loop_targets)
+
+    async def test_volume_adjustment_via_chat(self):
+        vol_payload = {
+            "entry": [
+                {
+                    "changes": [
+                        {
+                            "value": {
+                                "metadata": {"phone_number_id": "123456"},
+                                "messages": [
+                                    {
+                                        "from": "918239900206",
+                                        "type": "text",
+                                        "text": {"body": "volume 40%"},
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+        with patch.object(app_module, "send_text_message", new=AsyncMock(return_value=True)) as mock_msg:
+            resp = await app_module.webhook(FakeRequest(body_bytes=json.dumps(vol_payload).encode()))
+            self.assertEqual(resp, {"status": "volume_40"})
+            self.assertAlmostEqual(app_module.audio_volume, 0.4)
+            await asyncio.sleep(0)
+            mock_msg.assert_awaited_once_with("123456", "918239900206", "Song volume set to 40%")
+
+        self.assertEqual(app_module.apply_volume_command("mute"), 0)
+        self.assertEqual(app_module.apply_volume_command("unmute"), 100)
+        self.assertEqual(app_module.apply_volume_command("vol up"), 120)
+        self.assertEqual(app_module.apply_volume_command("vol down"), 100)
 
 
 if __name__ == "__main__":
