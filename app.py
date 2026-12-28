@@ -34,12 +34,24 @@ TURN_URL = os.getenv("TURN_URL", "")
 TURN_USERNAME = os.getenv("TURN_USERNAME", "")
 TURN_CREDENTIAL = os.getenv("TURN_CREDENTIAL", "")
 
-# Comma-separated digits with country code, e.g. "919811111111,919822222222"
+# Comma-separated digits with country code, e.g. "919811111111,919822222222" or "*" for all
+_raw_allowed = [n.strip() for n in os.getenv("ALLOWED_NUMBERS", "").split(",") if n.strip()]
+ALLOW_ALL_NUMBERS = "*" in _raw_allowed
 ALLOWED_NUMBERS = {
     "".join(ch for ch in n if ch.isdigit())
-    for n in os.getenv("ALLOWED_NUMBERS", "").split(",")
-    if n.strip()
+    for n in _raw_allowed
+    if n != "*" and any(ch.isdigit() for ch in n)
 }
+
+
+def is_caller_allowed(caller: str) -> bool:
+    if ALLOW_ALL_NUMBERS:
+        return True
+    if not caller:
+        return False
+    if caller in ALLOWED_NUMBERS:
+        return True
+    return len(caller) >= 10 and caller[-10:] in ALLOWED_NUMBERS
 
 # Keep active RTCPeerConnection instances alive so GC doesn't close them
 active_calls: dict[str, RTCPeerConnection] = {}
@@ -287,7 +299,7 @@ async def webhook(request: Request):
                     continue
 
                 if event == "connect":
-                    if caller not in ALLOWED_NUMBERS:
+                    if not is_caller_allowed(caller):
                         logger.info("Rejecting unauthorized caller: %s", caller)
                         asyncio.create_task(
                             meta_call_action(
