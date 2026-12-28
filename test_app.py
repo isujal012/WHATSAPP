@@ -1,0 +1,339 @@
+import asyncio
+import hashlib
+import hmac
+import json
+import sys
+import types
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+
+def _install_missing_stubs() -> None:
+    """Provide lightweight stubs when optional runtime deps aren't installed locally."""
+    if "httpx" not in sys.modules:
+        try:
+            import httpx  # noqa: F401
+        except ImportError:
+            httpx_mod = types.ModuleType("httpx")
+
+            class HTTPError(Exception):
+                pass
+
+            class AsyncClient:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *args):
+                    return False
+
+                async def post(self, *args, **kwargs):
+                    raise NotImplementedError
+
+                async def aclose(self):
+                    pass
+
+            httpx_mod.HTTPError = HTTPError
+            httpx_mod.AsyncClient = AsyncClient
+            sys.modules["httpx"] = httpx_mod
+
+    if "av" not in sys.modules:
+        try:
+            import av  # noqa: F401
+        except ImportError:
+            av_mod = types.ModuleType("av")
+
+            class AudioFrame:
+                @staticmethod
+                def from_ndarray(arr, format="s16", layout="mono"):
+                    frame = AudioFrame()
+                    frame.arr = arr
+                    frame.format = format
+                    frame.layout = layout
+                    return frame
+
+            av_mod.AudioFrame = AudioFrame
+            sys.modules["av"] = av_mod
+
+    if "aiortc" not in sys.modules:
+        try:
+            import aiortc  # noqa: F401
+        except ImportError:
+            aiortc_mod = types.ModuleType("aiortc")
+
+            class MediaStreamTrack:
+                kind = "audio"
+
+            class RTCIceServer:
+                def __init__(self, urls=None, username=None, credential=None):
+                    self.urls = urls
+                    self.username = username
+                    self.credential = credential
+
+            class RTCConfiguration:
+                def __init__(self, iceServers=None):
+                    self.iceServers = iceServers or []
+
+            class RTCSessionDescription:
+                def __init__(self, sdp="", type="offer"):
+                    self.sdp = sdp
+                    self.type = type
+
+            class RTCPeerConnection:
+                def __init__(self, configuration=None):
+                    self.configuration = configuration
+                    self.connectionState = "new"
+                    self.localDescription = RTCSessionDescription(sdp="v=0\r\n", type="answer")
+                    self._handlers = {}
+
+                def on(self, event):
+                    def decorator(fn):
+                        self._handlers[event] = fn
+                        return fn
+
+                    return decorator
+
+                async def setRemoteDescription(self, desc):
+                    self.remoteDescription = desc
+
+                def addTrack(self, track):
+                    self.track = track
+
+                async def createAnswer(self):
+                    return RTCSessionDescription(sdp="v=0\r\n", type="answer")
+
+                async def setLocalDescription(self, desc):
+                    self.localDescription = desc
+
+                async def close(self):
+                    self.connectionState = "closed"
+
+            aiortc_mod.MediaStreamTrack = MediaStreamTrack
+            aiortc_mod.RTCIceServer = RTCIceServer
+            aiortc_mod.RTCConfiguration = RTCConfiguration
+            aiortc_mod.RTCSessionDescription = RTCSessionDescription
+            aiortc_mod.RTCPeerConnection = RTCPeerConnection
+            sys.modules["aiortc"] = aiortc_mod
+
+    if "fastapi" not in sys.modules:
+        try:
+            import fastapi  # noqa: F401
+        except ImportError:
+            fastapi_mod = types.ModuleType("fastapi")
+
+            class Response:
+                def __init__(self, content="", media_type=None, status_code=200):
+                    self.content = content
+                    self.media_type = media_type
+                    self.status_code = status_code
+
+            class Request:
+                def __init__(self, query_params=None, headers=None, body_bytes=b""):
+                    self.query_params = query_params or {}
+                    self.headers = headers or {}
+                    self._body = body_bytes
+
+                async def body(self):
+                    return self._body
+
+                async def json(self):
+                    return json.loads(self._body.decode("utf-8"))
+
+            class FastAPI:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def get(self, _path):
+                    return lambda fn: fn
+
+                def post(self, _path):
+                    return lambda fn: fn
+
+            fastapi_mod.FastAPI = FastAPI
+            fastapi_mod.Request = Request
+            fastapi_mod.Response = Response
+            sys.modules["fastapi"] = fastapi_mod
+
+
+_install_missing_stubs()
+
+import app as app_module  # noqa: E402
+
+
+class FakeRequest:
+    def __init__(self, query_params=None, headers=None, body_bytes=b""):
+        self.query_params = query_params or {}
+        self.headers = headers or {}
+        self._body = body_bytes
+
+    async def body(self):
+        return self._body
+
+    async def json(self):
+        return json.loads(self._body.decode("utf-8"))
+
+
+class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        app_module.active_calls.clear()
+        app_module.VERIFY_TOKEN = "test-verify-token"
+        app_module.WHATSAPP_TOKEN = "test-wa-token"
+        app_module.APP_SECRET = ""
+        app_module.ALLOWED_NUMBERS = {"919811111111"}
+
+    async def test_root_and_health(self):
+        self.assertEqual(await app_module.root(), {"service": "whatsapp-auto-pickup", "status": "running"})
+        self.assertEqual(await app_module.health(), {"ok": True, "active_calls": 0})
+
+    async def test_webhook_verify_success_and_failure(self):
+        ok_req = FakeRequest(
+            query_params={
+                "hub.mode": "subscribe",
+                "hub.verify_token": "test-verify-token",
+                "hub.challenge": "12345",
+            }
+        )
+        ok_resp = await app_module.verify(ok_req)
+        self.assertEqual(ok_resp.status_code, 200)
+        self.assertEqual(ok_resp.content, "12345")
+
+        bad_req = FakeRequest(
+            query_params={
+                "hub.mode": "subscribe",
+                "hub.verify_token": "wrong-token",
+                "hub.challenge": "12345",
+            }
+        )
+        bad_resp = await app_module.verify(bad_req)
+        self.assertEqual(bad_resp.status_code, 403)
+
+    async def test_signature_verification(self):
+        app_module.APP_SECRET = "my-app-secret"
+        payload = b'{"entry":[]}'
+        sig = "sha256=" + hmac.new(b"my-app-secret", payload, hashlib.sha256).hexdigest()
+
+        bad_req = FakeRequest(headers={"X-Hub-Signature-256": "sha256=deadbeef"}, body_bytes=payload)
+        bad_resp = await app_module.webhook(bad_req)
+        self.assertEqual(bad_resp.status_code, 403)
+
+        ok_req = FakeRequest(headers={"X-Hub-Signature-256": sig}, body_bytes=payload)
+        ok_resp = await app_module.webhook(ok_req)
+        self.assertEqual(ok_resp, {"ok": True})
+
+    async def test_empty_entry_and_invalid_json(self):
+        bad_json_req = FakeRequest(body_bytes=b"not-json")
+        bad_json_resp = await app_module.webhook(bad_json_req)
+        self.assertEqual(bad_json_resp.status_code, 400)
+
+        empty_lists_req = FakeRequest(body_bytes=json.dumps({"entry": []}).encode())
+        self.assertEqual(await app_module.webhook(empty_lists_req), {"ok": True})
+
+    async def test_webhook_rejects_unauthorized_and_accepts_allowed(self):
+        unauth_payload = {
+            "entry": [
+                {
+                    "changes": [
+                        {
+                            "value": {
+                                "metadata": {"phone_number_id": "123456"},
+                                "calls": [
+                                    {"id": "call-1", "event": "connect", "from": "+91 99999 00000"}
+                                ],
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+        with patch.object(app_module, "meta_call_action", new=AsyncMock(return_value=True)) as mock_meta:
+            resp = await app_module.webhook(FakeRequest(body_bytes=json.dumps(unauth_payload).encode()))
+            self.assertEqual(resp, {"status": "rejected"})
+            await asyncio.sleep(0)
+            mock_meta.assert_awaited_once_with("123456", {"call_id": "call-1", "action": "reject"})
+
+        allowed_payload = {
+            "entry": [
+                {
+                    "changes": [
+                        {
+                            "value": {
+                                "metadata": {"phone_number_id": "123456"},
+                                "calls": [
+                                    {
+                                        "id": "call-2",
+                                        "event": "connect",
+                                        "from": "+91-98111-11111",
+                                        "session": {"sdp": "v=0\r\n"},
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+        with patch.object(app_module, "handle_accept", new=AsyncMock()) as mock_accept:
+            resp = await app_module.webhook(FakeRequest(body_bytes=json.dumps(allowed_payload).encode()))
+            self.assertEqual(resp, {"status": "accepting"})
+            await asyncio.sleep(0)
+            mock_accept.assert_awaited_once_with("call-2", "123456", "v=0\r\n")
+
+    async def test_handle_accept_and_terminate_race(self):
+        actions = []
+
+        async def fake_meta_action(phone_id, payload):
+            actions.append(payload["action"])
+            if payload["action"] == "pre_accept":
+                # Simulate terminate arriving while sleeping between pre_accept and accept
+                await app_module.cleanup_call("call-race")
+            return True
+
+        with patch.object(app_module, "meta_call_action", side_effect=fake_meta_action):
+            await app_module.handle_accept("call-race", "123456", "v=0\r\n")
+
+        self.assertEqual(actions, ["pre_accept"])
+        self.assertNotIn("call-race", app_module.active_calls)
+
+    async def test_handle_accept_full_flow(self):
+        actions = []
+
+        async def fake_meta_action(phone_id, payload):
+            actions.append((payload["action"], payload["session"]["sdp"]))
+            return True
+
+        with patch.object(app_module, "meta_call_action", side_effect=fake_meta_action):
+            await app_module.handle_accept("call-ok", "123456", "v=0\r\n")
+
+        self.assertEqual(len(actions), 2)
+        self.assertEqual(actions[0][0], "pre_accept")
+        self.assertEqual(actions[1][0], "accept")
+        self.assertEqual(actions[0][1], actions[1][1])
+        self.assertIn("call-ok", app_module.active_calls)
+
+        # Terminate cleans up active_calls and closes peer connection
+        pc = app_module.active_calls["call-ok"]
+        pc.close = AsyncMock()
+        term_payload = {
+            "entry": [
+                {
+                    "changes": [
+                        {
+                            "value": {
+                                "metadata": {"phone_number_id": "123456"},
+                                "calls": [{"id": "call-ok", "event": "terminate"}],
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+        resp = await app_module.webhook(FakeRequest(body_bytes=json.dumps(term_payload).encode()))
+        self.assertEqual(resp, {"status": "terminated"})
+        pc.close.assert_awaited_once()
+        self.assertNotIn("call-ok", app_module.active_calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,313 @@
+import asyncio
+import fractions
+import hashlib
+import hmac
+import logging
+import os
+import time
+from contextlib import asynccontextmanager
+
+import httpx
+import numpy as np
+from av import AudioFrame
+from aiortc import (
+    MediaStreamTrack,
+    RTCConfiguration,
+    RTCIceServer,
+    RTCPeerConnection,
+    RTCSessionDescription,
+)
+from fastapi import FastAPI, Request, Response
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("whatsapp-auto-pickup")
+
+VERIFY_TOKEN = os.getenv("VERIFY_TOKEN", "my-secret-token")
+WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")
+APP_SECRET = os.getenv("APP_SECRET", "")
+GRAPH_URL = os.getenv("GRAPH_URL", "https://graph.facebook.com/v24.0").rstrip("/")
+STUN_URL = os.getenv("STUN_URL", "stun:stun.l.google.com:19302")
+TURN_URL = os.getenv("TURN_URL", "")
+TURN_USERNAME = os.getenv("TURN_USERNAME", "")
+TURN_CREDENTIAL = os.getenv("TURN_CREDENTIAL", "")
+
+# Comma-separated digits with country code, e.g. "919811111111,919822222222"
+ALLOWED_NUMBERS = {
+    "".join(ch for ch in n if ch.isdigit())
+    for n in os.getenv("ALLOWED_NUMBERS", "").split(",")
+    if n.strip()
+}
+
+# Keep active RTCPeerConnection instances alive so GC doesn't close them
+active_calls: dict[str, RTCPeerConnection] = {}
+http_client: httpx.AsyncClient | None = None
+
+
+def build_rtc_configuration() -> RTCConfiguration:
+    ice_servers: list[RTCIceServer] = []
+    if STUN_URL:
+        ice_servers.append(RTCIceServer(urls=[STUN_URL]))
+    if TURN_URL:
+        ice_servers.append(
+            RTCIceServer(
+                urls=[TURN_URL],
+                username=TURN_USERNAME or None,
+                credential=TURN_CREDENTIAL or None,
+            )
+        )
+    return RTCConfiguration(iceServers=ice_servers)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global http_client
+    http_client = httpx.AsyncClient(timeout=15)
+    if not APP_SECRET:
+        logger.warning("APP_SECRET is not set; POST /webhook signatures will not be verified")
+    if not WHATSAPP_TOKEN:
+        logger.warning("WHATSAPP_TOKEN is not set; Meta Call API requests will fail")
+    try:
+        yield
+    finally:
+        for call_id, pc in list(active_calls.items()):
+            active_calls.pop(call_id, None)
+            try:
+                await pc.close()
+            except Exception as exc:
+                logger.warning("Error closing peer connection %s on shutdown: %s", call_id, exc)
+        if http_client is not None:
+            await http_client.aclose()
+            http_client = None
+
+
+app = FastAPI(title="WhatsApp Auto-Pickup", lifespan=lifespan)
+
+
+class SilenceTrack(MediaStreamTrack):
+    """Sends silent 48kHz Opus frames so WhatsApp keeps the call connected."""
+
+    kind = "audio"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._sample_rate = 48000
+        self._samples = 960  # 20ms frame at 48kHz
+        self._pts = 0
+        self._start = time.time()
+
+    async def recv(self) -> AudioFrame:
+        target = self._start + (self._pts / self._sample_rate)
+        delay = target - time.time()
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+        frame = AudioFrame.from_ndarray(
+            np.zeros((1, self._samples), dtype=np.int16),
+            format="s16",
+            layout="mono",
+        )
+        frame.sample_rate = self._sample_rate
+        frame.pts = self._pts
+        frame.time_base = fractions.Fraction(1, self._sample_rate)
+        self._pts += self._samples
+        return frame
+
+
+def verify_signature(body: bytes, signature_header: str | None) -> bool:
+    if not APP_SECRET:
+        return True
+    if not signature_header or not signature_header.startswith("sha256="):
+        return False
+    expected = hmac.new(APP_SECRET.encode("utf-8"), body, hashlib.sha256).hexdigest()
+    provided = signature_header.split("=", 1)[1]
+    return hmac.compare_digest(expected, provided)
+
+
+async def meta_call_action(phone_id: str, payload: dict) -> bool:
+    if not WHATSAPP_TOKEN:
+        logger.error("WHATSAPP_TOKEN is not set; skipping action=%s", payload.get("action"))
+        return False
+
+    url = f"{GRAPH_URL}/{phone_id}/calls"
+    headers = {
+        "Authorization": f"Bearer {WHATSAPP_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    body = {"messaging_product": "whatsapp", **payload}
+
+    try:
+        if http_client is not None:
+            resp = await http_client.post(url, headers=headers, json=body)
+        else:
+            async with httpx.AsyncClient(timeout=15) as client:
+                resp = await client.post(url, headers=headers, json=body)
+        logger.info(
+            "Meta action=%s status=%s body=%s",
+            payload.get("action"),
+            resp.status_code,
+            resp.text,
+        )
+        return 200 <= resp.status_code < 300
+    except httpx.HTTPError as exc:
+        logger.error("Meta action=%s request failed: %s", payload.get("action"), exc)
+        return False
+
+
+async def cleanup_call(call_id: str) -> None:
+    pc = active_calls.pop(call_id, None)
+    if pc is not None:
+        try:
+            await pc.close()
+        except Exception as exc:
+            logger.warning("Error closing peer connection %s: %s", call_id, exc)
+
+
+async def handle_accept(call_id: str, phone_id: str, sdp_offer: str) -> None:
+    if not sdp_offer:
+        logger.error("Missing SDP offer for call %s; rejecting", call_id)
+        await meta_call_action(phone_id, {"call_id": call_id, "action": "reject"})
+        return
+
+    pc = RTCPeerConnection(configuration=build_rtc_configuration())
+    active_calls[call_id] = pc
+
+    @pc.on("connectionstatechange")
+    async def on_state() -> None:
+        logger.info("Call %s WebRTC state=%s", call_id, pc.connectionState)
+        if pc.connectionState in ("failed", "closed"):
+            await cleanup_call(call_id)
+
+    try:
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp_offer, type="offer"))
+        # Add audio track BEFORE generating the SDP answer
+        pc.addTrack(SilenceTrack())
+
+        answer = await pc.createAnswer()
+        await pc.setLocalDescription(answer)
+        sdp_answer = pc.localDescription.sdp
+
+        if active_calls.get(call_id) is not pc:
+            logger.info("Call %s terminated before pre_accept; aborting", call_id)
+            await pc.close()
+            return
+
+        # Meta requires the exact same SDP answer in both pre_accept and accept
+        pre_ok = await meta_call_action(
+            phone_id,
+            {
+                "call_id": call_id,
+                "action": "pre_accept",
+                "session": {"sdp_type": "answer", "sdp": sdp_answer},
+            },
+        )
+        if not pre_ok:
+            logger.error("pre_accept failed for call %s; cleaning up", call_id)
+            await cleanup_call(call_id)
+            return
+
+        await asyncio.sleep(0.3)
+
+        if active_calls.get(call_id) is not pc:
+            logger.info("Call %s terminated before accept; aborting", call_id)
+            await pc.close()
+            return
+
+        accept_ok = await meta_call_action(
+            phone_id,
+            {
+                "call_id": call_id,
+                "action": "accept",
+                "session": {"sdp_type": "answer", "sdp": sdp_answer},
+            },
+        )
+        if not accept_ok:
+            logger.error("accept failed for call %s; cleaning up", call_id)
+            await cleanup_call(call_id)
+    except Exception as exc:
+        logger.exception("Error handling call %s: %s", call_id, exc)
+        await cleanup_call(call_id)
+
+
+@app.get("/")
+async def root():
+    return {"service": "whatsapp-auto-pickup", "status": "running"}
+
+
+@app.get("/health")
+async def health():
+    return {"ok": True, "active_calls": len(active_calls)}
+
+
+@app.get("/webhook")
+async def verify(request: Request):
+    q = request.query_params
+    if q.get("hub.mode") == "subscribe" and q.get("hub.verify_token") == VERIFY_TOKEN:
+        return Response(content=q.get("hub.challenge", ""), media_type="text/plain")
+    return Response(status_code=403)
+
+
+@app.post("/webhook")
+async def webhook(request: Request):
+    raw_body = await request.body()
+    if not verify_signature(raw_body, request.headers.get("X-Hub-Signature-256")):
+        logger.warning("Rejected webhook request with invalid signature")
+        return Response(status_code=403)
+
+    try:
+        data = await request.json()
+    except Exception:
+        return Response(status_code=400)
+
+    if not isinstance(data, dict):
+        return Response(status_code=400)
+
+    statuses: list[str] = []
+    for entry in data.get("entry") or []:
+        if not isinstance(entry, dict):
+            continue
+        for change in entry.get("changes") or []:
+            if not isinstance(change, dict):
+                continue
+            value = change.get("value")
+            if not isinstance(value, dict):
+                continue
+
+            phone_id = value.get("metadata", {}).get("phone_number_id")
+            for call in value.get("calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                call_id = call.get("id")
+                event = call.get("event")
+                caller = "".join(ch for ch in str(call.get("from", "")) if ch.isdigit())
+
+                if not call_id or not phone_id:
+                    continue
+
+                if event == "connect":
+                    if caller not in ALLOWED_NUMBERS:
+                        logger.info("Rejecting unauthorized caller: %s", caller)
+                        asyncio.create_task(
+                            meta_call_action(
+                                phone_id,
+                                {"call_id": call_id, "action": "reject"},
+                            )
+                        )
+                        statuses.append("rejected")
+                    else:
+                        logger.info("Accepting allowed caller: %s", caller)
+                        sdp_offer = call.get("session", {}).get("sdp", "")
+                        asyncio.create_task(handle_accept(call_id, phone_id, sdp_offer))
+                        statuses.append("accepting")
+                elif event == "terminate":
+                    logger.info("Terminating call %s", call_id)
+                    await cleanup_call(call_id)
+                    statuses.append("terminated")
+
+    if len(statuses) == 1:
+        return {"status": statuses[0]}
+    if statuses:
+        return {"statuses": statuses}
+    return {"ok": True}
