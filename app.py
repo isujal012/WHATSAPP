@@ -110,6 +110,7 @@ stats = {
     "calls_rejected": 0,
     "messages_in": 0,
     "messages_out": 0,
+    "last_error": "",
 }
 
 
@@ -382,9 +383,15 @@ async def meta_api_post(phone_id: str, endpoint: str, payload: dict) -> tuple[bo
             data = resp.json()
         except Exception:
             data = {}
-        return 200 <= resp.status_code < 300, data
+        ok = 200 <= resp.status_code < 300
+        if ok:
+            stats["last_error"] = ""
+        else:
+            stats["last_error"] = f"Meta {endpoint} {resp.status_code}: {resp.text[:200]}"
+        return ok, data
     except httpx.HTTPError as exc:
         logger.error("Meta %s request failed: %s", endpoint, exc)
+        stats["last_error"] = f"Meta {endpoint} error: {exc}"
         return False, {}
 
 
@@ -509,13 +516,17 @@ async def send_human_reply(
     user_text: str,
     message_id: str = "",
 ) -> None:
-    if message_id:
-        await mark_message_read(phone_id, message_id)
-    reply_text = await generate_ai_reply(user_text, to_number)
-    delay = compute_typing_delay(reply_text)
-    if delay > 0:
-        await asyncio.sleep(delay)
-    await send_text_message(phone_id, to_number, reply_text)
+    try:
+        if message_id:
+            await mark_message_read(phone_id, message_id)
+        reply_text = await generate_ai_reply(user_text, to_number)
+        delay = compute_typing_delay(reply_text)
+        if delay > 0:
+            await asyncio.sleep(delay)
+        await send_text_message(phone_id, to_number, reply_text)
+    except Exception as exc:
+        logger.exception("Error in send_human_reply to %s: %s", to_number, exc)
+        stats["last_error"] = f"Reply error: {exc}"
 
 
 async def send_text_message(phone_id: str, to_number: str, body_text: str) -> bool:
@@ -1016,6 +1027,9 @@ ADMIN_HTML = """<!DOCTYPE html>
         document.getElementById("statVol").textContent = currentVol + "%";
         document.getElementById("btnChatbot").textContent = "Chatbot: " + (data.chatbot_enabled ? "ON" : "OFF");
         document.getElementById("hdrStatus").textContent = "Audio: " + data.audio_source;
+        if (data.stats && data.stats.last_error) {
+          setNote("Last API error: " + data.stats.last_error);
+        }
 
         const contacts = Object.keys(data.chats || {});
         if (!selectedContact && contacts.length) {
