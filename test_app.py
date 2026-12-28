@@ -181,6 +181,11 @@ class FakeRequest:
 class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         app_module.active_calls.clear()
+        app_module.pending_outbound_calls.clear()
+        app_module.outbound_loop_targets.clear()
+        app_module.outbound_retry_counts.clear()
+        app_module.outbound_call_meta.clear()
+        app_module.CALL_RETRY_DELAY = 0.0
         app_module.VERIFY_TOKEN = "test-verify-token"
         app_module.WHATSAPP_TOKEN = "test-wa-token"
         app_module.APP_SECRET = ""
@@ -412,6 +417,38 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp, {"status": "outbound_connected"})
             await asyncio.sleep(0)
             mock_ans.assert_awaited_once_with("out-call-1", "v=0\r\n")
+
+    async def test_outbound_call_retries_until_accepted(self):
+        app_module.outbound_loop_targets["918239900206"] = "123456"
+        app_module.outbound_retry_counts["918239900206"] = 0
+        app_module.outbound_call_meta["out-miss-1"] = ("918239900206", "123456", False)
+
+        term_payload = {
+            "entry": [
+                {
+                    "changes": [
+                        {
+                            "value": {
+                                "metadata": {"phone_number_id": "123456"},
+                                "calls": [{"id": "out-miss-1", "event": "terminate"}],
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+        with patch.object(app_module, "initiate_outbound_call", new=AsyncMock()) as mock_retry:
+            resp = await app_module.webhook(FakeRequest(body_bytes=json.dumps(term_payload).encode()))
+            self.assertEqual(resp, {"status": "terminated"})
+            await asyncio.sleep(0.01)
+            mock_retry.assert_awaited_once_with("123456", "918239900206")
+            self.assertEqual(app_module.outbound_retry_counts["918239900206"], 1)
+
+        # Once answered, loop stops
+        app_module.outbound_call_meta["out-hit-2"] = ("918239900206", "123456", False)
+        app_module.active_calls["out-hit-2"] = MagicMock(setRemoteDescription=AsyncMock())
+        await app_module.handle_outbound_answer("out-hit-2", "v=0\r\n")
+        self.assertNotIn("918239900206", app_module.outbound_loop_targets)
 
 
 if __name__ == "__main__":

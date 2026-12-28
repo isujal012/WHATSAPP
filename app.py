@@ -41,6 +41,13 @@ WAKE_WORDS = [
     for w in os.getenv("WAKE_WORDS", "babu call karna").split(",")
     if w.strip()
 ]
+STOP_WORDS = [
+    w.strip().lower()
+    for w in os.getenv("STOP_WORDS", "stop,ruk,band kar,cancel").split(",")
+    if w.strip()
+]
+MAX_CALL_RETRIES = int(os.getenv("MAX_CALL_RETRIES", "10"))
+CALL_RETRY_DELAY = float(os.getenv("CALL_RETRY_DELAY", "2.0"))
 
 ALLOW_ALL_NUMBERS = os.getenv("ALLOW_ALL_NUMBERS", "").strip().lower() in ("1", "true", "yes")
 RAW_ALLOWED = os.getenv("ALLOWED_NUMBERS", "")
@@ -67,6 +74,9 @@ def is_caller_allowed(caller: str) -> bool:
 # Keep active RTCPeerConnection instances alive so GC doesn't close them
 active_calls: dict[str, RTCPeerConnection] = {}
 pending_outbound_calls: dict[str, str] = {}
+outbound_loop_targets: dict[str, str] = {}
+outbound_retry_counts: dict[str, int] = {}
+outbound_call_meta: dict[str, tuple[str, str, bool]] = {}
 http_client: httpx.AsyncClient | None = None
 
 
@@ -338,6 +348,7 @@ async def initiate_outbound_call(phone_id: str, to_number: str) -> None:
         if calls and isinstance(calls[0], dict) and calls[0].get("id"):
             call_id = calls[0]["id"]
             active_calls[call_id] = pc
+            outbound_call_meta[call_id] = (to_number, phone_id, False)
             logger.info("Outbound call %s initiated to %s", call_id, to_number)
         else:
             logger.warning("Outbound call succeeded without call_id: %s", data)
@@ -350,7 +361,22 @@ async def initiate_outbound_call(phone_id: str, to_number: str) -> None:
             await pc.close()
 
 
+async def retry_outbound_call(phone_id: str, to_number: str) -> None:
+    await asyncio.sleep(CALL_RETRY_DELAY)
+    if to_number not in outbound_loop_targets:
+        return
+    logger.info("Retrying outbound call to %s (attempt %s)", to_number, outbound_retry_counts.get(to_number, 1))
+    await initiate_outbound_call(phone_id, to_number)
+
+
 async def handle_outbound_answer(call_id: str, sdp_answer: str) -> None:
+    meta = outbound_call_meta.get(call_id)
+    if meta:
+        to_number, phone_id, _ = meta
+        outbound_call_meta[call_id] = (to_number, phone_id, True)
+        outbound_loop_targets.pop(to_number, None)
+        outbound_retry_counts.pop(to_number, None)
+
     pc = active_calls.get(call_id)
     if pc is None:
         logger.warning("No active outbound peer connection for call %s", call_id)
@@ -494,8 +520,15 @@ async def webhook(request: Request):
                 msg_type = msg.get("type")
                 if msg_type == "text":
                     text_body = msg.get("text", {}).get("body", "").strip().lower()
-                    if any(w in text_body for w in WAKE_WORDS):
-                        logger.info("Wake word matched from %s; initiating outbound call", sender)
+                    if any(w in text_body for w in STOP_WORDS):
+                        logger.info("Stop word received from %s; stopping call loop", sender)
+                        outbound_loop_targets.pop(sender, None)
+                        outbound_retry_counts.pop(sender, None)
+                        statuses.append("stopped_loop")
+                    elif any(w in text_body for w in WAKE_WORDS):
+                        logger.info("Wake word matched from %s; starting outbound call loop", sender)
+                        outbound_loop_targets[sender] = phone_id
+                        outbound_retry_counts[sender] = 0
                         asyncio.create_task(initiate_outbound_call(phone_id, sender))
                         statuses.append("calling_user")
                 elif msg_type == "interactive":
@@ -539,6 +572,18 @@ async def webhook(request: Request):
                 elif event == "terminate":
                     logger.info("Terminating call %s", call_id)
                     await cleanup_call(call_id)
+                    meta = outbound_call_meta.pop(call_id, None)
+                    if meta:
+                        to_number, out_phone_id, was_answered = meta
+                        if not was_answered and to_number in outbound_loop_targets:
+                            retries = outbound_retry_counts.get(to_number, 0)
+                            if retries < MAX_CALL_RETRIES:
+                                outbound_retry_counts[to_number] = retries + 1
+                                asyncio.create_task(retry_outbound_call(out_phone_id, to_number))
+                            else:
+                                logger.info("Max call retries reached for %s; stopping loop", to_number)
+                                outbound_loop_targets.pop(to_number, None)
+                                outbound_retry_counts.pop(to_number, None)
                     statuses.append("terminated")
 
     if len(statuses) == 1:
