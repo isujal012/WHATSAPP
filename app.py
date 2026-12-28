@@ -36,6 +36,11 @@ TURN_USERNAME = os.getenv("TURN_USERNAME", "")
 TURN_CREDENTIAL = os.getenv("TURN_CREDENTIAL", "")
 AUDIO_URL = os.getenv("AUDIO_URL", "").strip()
 AUDIO_FILE = os.getenv("AUDIO_FILE", "song.mp3").strip()
+WAKE_WORDS = [
+    w.strip().lower()
+    for w in os.getenv("WAKE_WORDS", "babu call karna").split(",")
+    if w.strip()
+]
 
 ALLOW_ALL_NUMBERS = os.getenv("ALLOW_ALL_NUMBERS", "").strip().lower() in ("1", "true", "yes")
 RAW_ALLOWED = os.getenv("ALLOWED_NUMBERS", "")
@@ -61,6 +66,7 @@ def is_caller_allowed(caller: str) -> bool:
 
 # Keep active RTCPeerConnection instances alive so GC doesn't close them
 active_calls: dict[str, RTCPeerConnection] = {}
+pending_outbound_calls: dict[str, str] = {}
 http_client: httpx.AsyncClient | None = None
 
 
@@ -239,12 +245,12 @@ def verify_signature(body: bytes, signature_header: str | None) -> bool:
     return hmac.compare_digest(expected, provided)
 
 
-async def meta_call_action(phone_id: str, payload: dict) -> bool:
+async def meta_api_post(phone_id: str, endpoint: str, payload: dict) -> tuple[bool, dict]:
     if not WHATSAPP_TOKEN:
-        logger.error("WHATSAPP_TOKEN is not set; skipping action=%s", payload.get("action"))
-        return False
+        logger.error("WHATSAPP_TOKEN is not set; skipping %s", endpoint)
+        return False, {}
 
-    url = f"{GRAPH_URL}/{phone_id}/calls"
+    url = f"{GRAPH_URL}/{phone_id}/{endpoint}"
     headers = {
         "Authorization": f"Bearer {WHATSAPP_TOKEN}",
         "Content-Type": "application/json",
@@ -258,15 +264,103 @@ async def meta_call_action(phone_id: str, payload: dict) -> bool:
             async with httpx.AsyncClient(timeout=15) as client:
                 resp = await client.post(url, headers=headers, json=body)
         logger.info(
-            "Meta action=%s status=%s body=%s",
-            payload.get("action"),
+            "Meta %s action=%s status=%s body=%s",
+            endpoint,
+            payload.get("action") or payload.get("type"),
             resp.status_code,
             resp.text,
         )
-        return 200 <= resp.status_code < 300
+        try:
+            data = resp.json()
+        except Exception:
+            data = {}
+        return 200 <= resp.status_code < 300, data
     except httpx.HTTPError as exc:
-        logger.error("Meta action=%s request failed: %s", payload.get("action"), exc)
-        return False
+        logger.error("Meta %s request failed: %s", endpoint, exc)
+        return False, {}
+
+
+async def meta_call_action(phone_id: str, payload: dict) -> bool:
+    ok, _ = await meta_api_post(phone_id, "calls", payload)
+    return ok
+
+
+async def send_call_permission_request(phone_id: str, to_number: str) -> bool:
+    ok, _ = await meta_api_post(
+        phone_id,
+        "messages",
+        {
+            "recipient_type": "individual",
+            "to": to_number,
+            "type": "interactive",
+            "interactive": {
+                "type": "call_permission_request",
+                "action": {"name": "call_permission_request"},
+                "body": {"text": "Tap Allow so I can call you when you send your wake word."},
+            },
+        },
+    )
+    return ok
+
+
+async def initiate_outbound_call(phone_id: str, to_number: str) -> None:
+    pc = RTCPeerConnection(configuration=build_rtc_configuration())
+    call_id: str | None = None
+
+    @pc.on("connectionstatechange")
+    async def on_state() -> None:
+        logger.info("Outbound call %s WebRTC state=%s", call_id, pc.connectionState)
+        if call_id and pc.connectionState in ("failed", "closed"):
+            await cleanup_call(call_id)
+
+    try:
+        pc.addTrack(create_audio_track())
+        offer = await pc.createOffer()
+        await pc.setLocalDescription(offer)
+
+        ok, data = await meta_api_post(
+            phone_id,
+            "calls",
+            {
+                "to": to_number,
+                "action": "connect",
+                "session": {"sdp_type": "offer", "sdp": pc.localDescription.sdp},
+            },
+        )
+        if not ok:
+            logger.warning("Outbound call to %s failed; requesting call permission", to_number)
+            await pc.close()
+            pending_outbound_calls[to_number] = phone_id
+            await send_call_permission_request(phone_id, to_number)
+            return
+
+        calls = data.get("calls") or []
+        if calls and isinstance(calls[0], dict) and calls[0].get("id"):
+            call_id = calls[0]["id"]
+            active_calls[call_id] = pc
+            logger.info("Outbound call %s initiated to %s", call_id, to_number)
+        else:
+            logger.warning("Outbound call succeeded without call_id: %s", data)
+            await pc.close()
+    except Exception as exc:
+        logger.exception("Error initiating outbound call to %s: %s", to_number, exc)
+        if call_id:
+            await cleanup_call(call_id)
+        else:
+            await pc.close()
+
+
+async def handle_outbound_answer(call_id: str, sdp_answer: str) -> None:
+    pc = active_calls.get(call_id)
+    if pc is None:
+        logger.warning("No active outbound peer connection for call %s", call_id)
+        return
+    try:
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp_answer, type="answer"))
+        logger.info("Set remote SDP answer for outbound call %s", call_id)
+    except Exception as exc:
+        logger.exception("Failed to set remote SDP answer for %s: %s", call_id, exc)
+        await cleanup_call(call_id)
 
 
 async def cleanup_call(call_id: str) -> None:
@@ -389,6 +483,30 @@ async def webhook(request: Request):
                 continue
 
             phone_id = value.get("metadata", {}).get("phone_number_id")
+
+            for msg in value.get("messages") or []:
+                if not isinstance(msg, dict) or not phone_id:
+                    continue
+                sender = "".join(ch for ch in str(msg.get("from", "")) if ch.isdigit())
+                if not is_caller_allowed(sender):
+                    continue
+
+                msg_type = msg.get("type")
+                if msg_type == "text":
+                    text_body = msg.get("text", {}).get("body", "").strip().lower()
+                    if any(w in text_body for w in WAKE_WORDS):
+                        logger.info("Wake word matched from %s; initiating outbound call", sender)
+                        asyncio.create_task(initiate_outbound_call(phone_id, sender))
+                        statuses.append("calling_user")
+                elif msg_type == "interactive":
+                    interactive = msg.get("interactive", {})
+                    if interactive.get("type") == "call_permission_reply":
+                        reply = interactive.get("call_permission_reply", {})
+                        if reply.get("response") == "accept" and pending_outbound_calls.pop(sender, None):
+                            logger.info("Call permission granted by %s; initiating outbound call", sender)
+                            asyncio.create_task(initiate_outbound_call(phone_id, sender))
+                            statuses.append("calling_user")
+
             for call in value.get("calls") or []:
                 if not isinstance(call, dict):
                     continue
@@ -400,7 +518,11 @@ async def webhook(request: Request):
                     continue
 
                 if event == "connect":
-                    if not is_caller_allowed(caller):
+                    session = call.get("session") or {}
+                    if session.get("sdp_type") == "answer":
+                        asyncio.create_task(handle_outbound_answer(call_id, session.get("sdp", "")))
+                        statuses.append("outbound_connected")
+                    elif not is_caller_allowed(caller):
                         logger.info("Rejecting unauthorized caller: %s", caller)
                         asyncio.create_task(
                             meta_call_action(
@@ -411,7 +533,7 @@ async def webhook(request: Request):
                         statuses.append("rejected")
                     else:
                         logger.info("Accepting allowed caller: %s", caller)
-                        sdp_offer = call.get("session", {}).get("sdp", "")
+                        sdp_offer = session.get("sdp", "")
                         asyncio.create_task(handle_accept(call_id, phone_id, sdp_offer))
                         statuses.append("accepting")
                 elif event == "terminate":

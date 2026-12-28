@@ -101,6 +101,9 @@ def _install_missing_stubs() -> None:
                 def addTrack(self, track):
                     self.track = track
 
+                async def createOffer(self):
+                    return RTCSessionDescription(sdp="v=0\r\n", type="offer")
+
                 async def createAnswer(self):
                     return RTCSessionDescription(sdp="v=0\r\n", type="answer")
 
@@ -348,6 +351,67 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
         app_module.AUDIO_FILE = "nonexistent_song.mp3"
         track = app_module.create_audio_track()
         self.assertIsInstance(track, app_module.SilenceTrack)
+
+    async def test_wake_word_triggers_outbound_call_and_answer(self):
+        wake_payload = {
+            "entry": [
+                {
+                    "changes": [
+                        {
+                            "value": {
+                                "metadata": {"phone_number_id": "123456"},
+                                "messages": [
+                                    {
+                                        "from": "918239900206",
+                                        "type": "text",
+                                        "text": {"body": "Babu call karna"},
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+        with patch.object(app_module, "initiate_outbound_call", new=AsyncMock()) as mock_out:
+            resp = await app_module.webhook(FakeRequest(body_bytes=json.dumps(wake_payload).encode()))
+            self.assertEqual(resp, {"status": "calling_user"})
+            await asyncio.sleep(0)
+            mock_out.assert_awaited_once_with("123456", "918239900206")
+
+        with patch.object(
+            app_module,
+            "meta_api_post",
+            new=AsyncMock(return_value=(True, {"calls": [{"id": "out-call-1"}]})),
+        ):
+            await app_module.initiate_outbound_call("123456", "918239900206")
+        self.assertIn("out-call-1", app_module.active_calls)
+
+        answer_payload = {
+            "entry": [
+                {
+                    "changes": [
+                        {
+                            "value": {
+                                "metadata": {"phone_number_id": "123456"},
+                                "calls": [
+                                    {
+                                        "id": "out-call-1",
+                                        "event": "connect",
+                                        "session": {"sdp_type": "answer", "sdp": "v=0\r\n"},
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+        with patch.object(app_module, "handle_outbound_answer", new=AsyncMock()) as mock_ans:
+            resp = await app_module.webhook(FakeRequest(body_bytes=json.dumps(answer_payload).encode()))
+            self.assertEqual(resp, {"status": "outbound_connected"})
+            await asyncio.sleep(0)
+            mock_ans.assert_awaited_once_with("out-call-1", "v=0\r\n")
 
 
 if __name__ == "__main__":
