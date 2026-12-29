@@ -38,7 +38,7 @@ TURN_USERNAME = os.getenv("TURN_USERNAME", "")
 TURN_CREDENTIAL = os.getenv("TURN_CREDENTIAL", "")
 AUDIO_URL = os.getenv("AUDIO_URL", "").strip()
 AUDIO_FILE = os.getenv("AUDIO_FILE", "song.mp3").strip()
-audio_volume = max(0.0, min(2.0, float(os.getenv("AUDIO_VOLUME", "1.0"))))
+audio_volume = max(0.0, min(2.0, float(os.getenv("AUDIO_VOLUME", "0.1"))))
 WAKE_WORDS = [
     w.strip().lower()
     for w in os.getenv("WAKE_WORDS", "babu call karna").split(",")
@@ -890,7 +890,7 @@ ADMIN_HTML = """<!DOCTYPE html>
       <div class="card"><div class="stat-label">Active Calls</div><div class="stat-val" id="statActive">0</div></div>
       <div class="card"><div class="stat-label">Msgs Received</div><div class="stat-val" id="statMsgIn">0</div></div>
       <div class="card"><div class="stat-label">Msgs Sent</div><div class="stat-val" id="statMsgOut">0</div></div>
-      <div class="card"><div class="stat-label">Song Volume</div><div class="stat-val" id="statVol">100%</div></div>
+      <div class="card"><div class="stat-label">Song Volume</div><div class="stat-val" id="statVol">10%</div></div>
     </div>
 
     <div class="layout">
@@ -908,6 +908,7 @@ ADMIN_HTML = """<!DOCTYPE html>
           <label>Audio Volume</label>
           <div class="btn-row">
             <button onclick="setVolume(0)">Mute</button>
+            <button onclick="setVolume(10)">10%</button>
             <button onclick="setVolume(50)">50%</button>
             <button onclick="setVolume(100)">100%</button>
             <button onclick="adjustVolume(-20)">-20%</button>
