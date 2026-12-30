@@ -2,11 +2,13 @@ import asyncio
 import fractions
 import hashlib
 import hmac
+import json
 import logging
 import os
 import random
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 
 import av
 import httpx
@@ -41,7 +43,7 @@ AUDIO_FILE = os.getenv("AUDIO_FILE", "song.mp3").strip()
 audio_volume = max(0.0, min(2.0, float(os.getenv("AUDIO_VOLUME", "0.1"))))
 WAKE_WORDS = [
     w.strip().lower()
-    for w in os.getenv("WAKE_WORDS", "babu call karna").split(",")
+    for w in os.getenv("WAKE_WORDS", "call karna").split(",")
     if w.strip()
 ]
 STOP_WORDS = [
@@ -51,7 +53,13 @@ STOP_WORDS = [
 ]
 MAX_CALL_RETRIES = int(os.getenv("MAX_CALL_RETRIES", "10"))
 CALL_RETRY_DELAY = float(os.getenv("CALL_RETRY_DELAY", "2.0"))
+BOT_ENABLED = os.getenv("BOT_ENABLED", "true").strip().lower() in ("1", "true", "yes")
 CHATBOT_ENABLED = os.getenv("CHATBOT_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+AUTO_SCHEDULE_ENABLED = os.getenv("AUTO_SCHEDULE_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+AUTO_DAILY_CALLS = int(os.getenv("AUTO_DAILY_CALLS", "3"))
+AUTO_DAILY_MSGS = int(os.getenv("AUTO_DAILY_MSGS", "6"))
+MEMORY_FILE = os.getenv("MEMORY_FILE", "bot_memory.json").strip()
+IST = timezone(timedelta(hours=5, minutes=30))
 TYPING_DELAY_ENABLED = os.getenv("TYPING_DELAY_ENABLED", "true").strip().lower() in ("1", "true", "yes")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
@@ -112,6 +120,58 @@ stats = {
     "messages_out": 0,
     "last_error": "",
 }
+daily_auto_state: dict[str, object] = {
+    "date": "",
+    "calls_done": 0,
+    "msgs_done": 0,
+    "next_call_ts": 0.0,
+    "next_msg_ts": 0.0,
+}
+
+
+def save_memory() -> None:
+    if not MEMORY_FILE:
+        return
+    try:
+        payload = {
+            "chat_histories": chat_histories,
+            "chat_logs": chat_logs,
+            "last_chatbot_reply": last_chatbot_reply,
+            "recent_calls": recent_calls,
+            "stats": stats,
+            "daily_auto_state": daily_auto_state,
+        }
+        with open(MEMORY_FILE, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+    except Exception as exc:
+        logger.warning("Failed to save memory to %s: %s", MEMORY_FILE, exc)
+
+
+def load_memory() -> None:
+    if not MEMORY_FILE or not os.path.exists(MEMORY_FILE):
+        return
+    try:
+        with open(MEMORY_FILE, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        if not isinstance(payload, dict):
+            return
+        if isinstance(payload.get("chat_histories"), dict):
+            chat_histories.update(payload["chat_histories"])
+        if isinstance(payload.get("chat_logs"), dict):
+            chat_logs.update(payload["chat_logs"])
+        if isinstance(payload.get("last_chatbot_reply"), dict):
+            last_chatbot_reply.update(payload["last_chatbot_reply"])
+        if isinstance(payload.get("recent_calls"), list):
+            recent_calls[:] = payload["recent_calls"][:25]
+        if isinstance(payload.get("stats"), dict):
+            for k in stats:
+                if k in payload["stats"]:
+                    stats[k] = payload["stats"][k]
+        if isinstance(payload.get("daily_auto_state"), dict):
+            daily_auto_state.update(payload["daily_auto_state"])
+        logger.info("Loaded memory from %s (%d contacts)", MEMORY_FILE, len(chat_histories))
+    except Exception as exc:
+        logger.warning("Failed to load memory from %s: %s", MEMORY_FILE, exc)
 
 
 def log_chat_message(number: str, direction: str, text: str) -> None:
@@ -127,6 +187,7 @@ def log_chat_message(number: str, direction: str, text: str) -> None:
     )
     if len(entries) > 50:
         entries[:] = entries[-50:]
+    save_memory()
 
 
 def log_call_event(number: str, direction: str, status: str, call_id: str = "") -> None:
@@ -142,6 +203,7 @@ def log_call_event(number: str, direction: str, status: str, call_id: str = "") 
     )
     if len(recent_calls) > 25:
         del recent_calls[25:]
+    save_memory()
 
 ALLOW_ALL_NUMBERS = os.getenv("ALLOW_ALL_NUMBERS", "").strip().lower() in ("1", "true", "yes")
 RAW_ALLOWED = os.getenv("ALLOWED_NUMBERS", "")
@@ -192,14 +254,18 @@ def build_rtc_configuration() -> RTCConfiguration:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global http_client
+    load_memory()
     http_client = httpx.AsyncClient(timeout=15)
     if not APP_SECRET:
         logger.warning("APP_SECRET is not set; POST /webhook signatures will not be verified")
     if not WHATSAPP_TOKEN:
         logger.warning("WHATSAPP_TOKEN is not set; Meta Call API requests will fail")
+    scheduler_task = asyncio.create_task(daily_scheduler_loop())
     try:
         yield
     finally:
+        scheduler_task.cancel()
+        save_memory()
         for call_id, pc in list(active_calls.items()):
             active_calls.pop(call_id, None)
             try:
@@ -914,10 +980,13 @@ ADMIN_HTML = """<!DOCTYPE html>
             <button onclick="adjustVolume(-20)">-20%</button>
             <button onclick="adjustVolume(20)">+20%</button>
           </div>
-          <label>Auto-Reply Chatbot</label>
+          <label>Bot &amp; Automation Toggles</label>
           <div class="btn-row">
+            <button id="btnBot" class="primary" onclick="toggleBot()">Bot: ON</button>
             <button id="btnChatbot" onclick="toggleChatbot()">Chatbot: ON</button>
+            <button id="btnScheduler" onclick="toggleScheduler()">Auto Daily: ON</button>
           </div>
+          <div class="status-note" id="dailyProgress"></div>
           <div class="status-note" id="cmdStatus"></div>
         </div>
 
@@ -992,9 +1061,21 @@ ADMIN_HTML = """<!DOCTYPE html>
       return setVolume(Math.max(0, Math.min(200, currentVol + delta)));
     }
 
+    async function toggleBot() {
+      const res = await postJson("/api/toggle-bot", {});
+      setNote("Bot is now " + (res.bot_enabled ? "ON" : "OFF"));
+      refresh();
+    }
+
     async function toggleChatbot() {
       const res = await postJson("/api/toggle-chatbot", {});
       setNote("Chatbot is now " + (res.chatbot_enabled ? "ON" : "OFF"));
+      refresh();
+    }
+
+    async function toggleScheduler() {
+      const res = await postJson("/api/toggle-scheduler", {});
+      setNote("Auto Daily Calls/Msgs is now " + (res.auto_schedule_enabled ? "ON" : "OFF"));
       refresh();
     }
 
@@ -1026,7 +1107,15 @@ ADMIN_HTML = """<!DOCTYPE html>
         document.getElementById("statMsgOut").textContent = data.stats.messages_out || 0;
         currentVol = data.volume_percent;
         document.getElementById("statVol").textContent = currentVol + "%";
+        document.getElementById("btnBot").textContent = "Bot: " + (data.bot_enabled ? "ON" : "OFF");
+        document.getElementById("btnBot").className = data.bot_enabled ? "primary" : "danger";
         document.getElementById("btnChatbot").textContent = "Chatbot: " + (data.chatbot_enabled ? "ON" : "OFF");
+        document.getElementById("btnScheduler").textContent = "Auto Daily: " + (data.auto_schedule_enabled ? "ON" : "OFF");
+        if (data.daily_auto) {
+          document.getElementById("dailyProgress").textContent =
+            "Today Auto: " + (data.daily_auto.calls_done || 0) + "/" + data.daily_targets.calls +
+            " calls, " + (data.daily_auto.msgs_done || 0) + "/" + data.daily_targets.msgs + " msgs";
+        }
         document.getElementById("hdrStatus").textContent = "Audio: " + data.audio_source;
         if (data.stats && data.stats.last_error) {
           setNote("Last API error: " + data.stats.last_error);
@@ -1110,7 +1199,11 @@ async def api_stats():
         "active_calls": len(active_calls),
         "stats": stats,
         "volume_percent": round(audio_volume * 100),
+        "bot_enabled": BOT_ENABLED,
         "chatbot_enabled": CHATBOT_ENABLED,
+        "auto_schedule_enabled": AUTO_SCHEDULE_ENABLED,
+        "daily_auto": daily_auto_state,
+        "daily_targets": {"calls": AUTO_DAILY_CALLS, "msgs": AUTO_DAILY_MSGS},
         "audio_source": audio_src,
         "loop_targets": list(outbound_loop_targets.keys()),
         "chats": chat_logs,
@@ -1166,11 +1259,93 @@ async def api_volume(request: Request):
     return {"ok": True, "volume": pct}
 
 
+@app.post("/api/toggle-bot")
+async def api_toggle_bot():
+    global BOT_ENABLED
+    BOT_ENABLED = not BOT_ENABLED
+    return {"ok": True, "bot_enabled": BOT_ENABLED}
+
+
 @app.post("/api/toggle-chatbot")
 async def api_toggle_chatbot():
     global CHATBOT_ENABLED
     CHATBOT_ENABLED = not CHATBOT_ENABLED
     return {"ok": True, "chatbot_enabled": CHATBOT_ENABLED}
+
+
+@app.post("/api/toggle-scheduler")
+async def api_toggle_scheduler():
+    global AUTO_SCHEDULE_ENABLED
+    AUTO_SCHEDULE_ENABLED = not AUTO_SCHEDULE_ENABLED
+    return {"ok": True, "auto_schedule_enabled": AUTO_SCHEDULE_ENABLED}
+
+
+def get_auto_targets() -> list[str]:
+    raw = os.getenv("AUTO_TARGET_NUMBERS", "").strip()
+    if raw:
+        return ["".join(ch for ch in n if ch.isdigit()) for n in raw.split(",") if n.strip()]
+    # Prefer full 11+ digit numbers from chat_logs, else ALLOWED_NUMBERS
+    known = [n for n in chat_logs.keys() if len(n) >= 11]
+    if known:
+        return known
+    return sorted(n for n in ALLOWED_NUMBERS if len(n) >= 11) or sorted(ALLOWED_NUMBERS)
+
+
+async def run_daily_scheduler_tick(now_dt: datetime | None = None) -> None:
+    if not BOT_ENABLED or not AUTO_SCHEDULE_ENABLED or not WHATSAPP_TOKEN:
+        return
+    now_dt = now_dt or datetime.now(IST)
+    today_str = now_dt.strftime("%Y-%m-%d")
+    now_ts = now_dt.timestamp()
+
+    if daily_auto_state.get("date") != today_str:
+        daily_auto_state["date"] = today_str
+        daily_auto_state["calls_done"] = 0
+        daily_auto_state["msgs_done"] = 0
+        daily_auto_state["next_call_ts"] = now_ts + random.uniform(600, 3600)
+        daily_auto_state["next_msg_ts"] = now_ts + random.uniform(300, 1800)
+        save_memory()
+
+    # Only send automatic calls/messages during daytime IST (09:00 - 22:30)
+    if not (9 <= now_dt.hour < 23):
+        return
+
+    targets = get_auto_targets()
+    if not targets:
+        return
+
+    phone_id = os.getenv("PHONE_NUMBER_ID", "1508251375704547")
+    calls_done = int(daily_auto_state.get("calls_done", 0))
+    msgs_done = int(daily_auto_state.get("msgs_done", 0))
+
+    if msgs_done < AUTO_DAILY_MSGS and now_ts >= float(daily_auto_state.get("next_msg_ts", 0)):
+        target = random.choice(targets)
+        prompt_seed = "Send a short, natural Hinglish check-in message asking how their day is going."
+        text = await generate_ai_reply(prompt_seed, target) if (GEMINI_API_KEY or OPENAI_API_KEY) else pick_girlfriend_reply("kaise ho", target)
+        await send_text_message(phone_id, target, text)
+        daily_auto_state["msgs_done"] = msgs_done + 1
+        # Space 5-6 messages across ~13 daytime hours (~1.5 - 2.5 hrs apart)
+        daily_auto_state["next_msg_ts"] = now_ts + random.uniform(5400, 9000)
+        save_memory()
+
+    if calls_done < AUTO_DAILY_CALLS and now_ts >= float(daily_auto_state.get("next_call_ts", 0)):
+        target = random.choice(targets)
+        await initiate_outbound_call(phone_id, target)
+        daily_auto_state["calls_done"] = calls_done + 1
+        # Space 2-3 calls across ~13 daytime hours (~3.5 - 4.5 hrs apart)
+        daily_auto_state["next_call_ts"] = now_ts + random.uniform(12600, 16200)
+        save_memory()
+
+
+async def daily_scheduler_loop() -> None:
+    while True:
+        try:
+            await run_daily_scheduler_tick()
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("Daily scheduler error: %s", exc)
+        await asyncio.sleep(60)
 
 
 @app.post("/api/send-message")
@@ -1238,6 +1413,9 @@ async def webhook(request: Request):
                     raw_text = msg.get("text", {}).get("body", "").strip()
                     stats["messages_in"] += 1
                     log_chat_message(sender, "in", raw_text)
+                    if not BOT_ENABLED:
+                        statuses.append("bot_off")
+                        continue
                     text_body = raw_text.lower()
                     new_vol = apply_volume_command(text_body)
                     if new_vol is not None:
@@ -1289,6 +1467,9 @@ async def webhook(request: Request):
                     if session.get("sdp_type") == "answer":
                         asyncio.create_task(handle_outbound_answer(call_id, session.get("sdp", "")))
                         statuses.append("outbound_connected")
+                    elif not BOT_ENABLED:
+                        logger.info("Bot is OFF; ignoring incoming call %s", call_id)
+                        statuses.append("bot_off")
                     elif not is_caller_allowed(caller):
                         stats["calls_rejected"] += 1
                         log_call_event(caller, "inbound", "rejected", call_id)

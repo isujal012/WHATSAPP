@@ -191,10 +191,19 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
         app_module.outbound_call_meta.clear()
         app_module.CALL_RETRY_DELAY = 0.0
         app_module.TYPING_DELAY_ENABLED = False
+        app_module.BOT_ENABLED = True
+        app_module.CHATBOT_ENABLED = True
+        app_module.AUTO_SCHEDULE_ENABLED = True
+        app_module.MEMORY_FILE = ""
         app_module.GEMINI_API_KEY = ""
         app_module.OPENAI_API_KEY = ""
         app_module.last_chatbot_reply.clear()
         app_module.chat_histories.clear()
+        app_module.chat_logs.clear()
+        app_module.recent_calls.clear()
+        app_module.daily_auto_state.update(
+            {"date": "", "calls_done": 0, "msgs_done": 0, "next_call_ts": 0.0, "next_msg_ts": 0.0}
+        )
         app_module.audio_volume = 1.0
         app_module.VERIFY_TOKEN = "test-verify-token"
         app_module.WHATSAPP_TOKEN = "test-wa-token"
@@ -232,6 +241,56 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
 
         await app_module.api_stop_loop(FakeRequest(body_bytes=json.dumps({"to": "918905823990"}).encode()))
         self.assertNotIn("918905823990", app_module.outbound_loop_targets)
+
+        bot_tog = await app_module.api_toggle_bot()
+        self.assertEqual(bot_tog, {"ok": True, "bot_enabled": False})
+        sched_tog = await app_module.api_toggle_scheduler()
+        self.assertEqual(sched_tog, {"ok": True, "auto_schedule_enabled": False})
+
+    async def test_memory_persistence_and_daily_scheduler(self):
+        import os
+        import tempfile
+        from datetime import datetime
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".json") as tmp:
+            mem_path = tmp.name
+        try:
+            app_module.MEMORY_FILE = mem_path
+            app_module.log_chat_message("918905823990", "in", "last chat msg")
+            app_module.chat_histories["918905823990"] = [{"role": "user", "content": "last chat msg"}]
+            app_module.save_memory()
+
+            app_module.chat_logs.clear()
+            app_module.chat_histories.clear()
+            app_module.load_memory()
+            self.assertEqual(app_module.chat_logs["918905823990"][0]["text"], "last chat msg")
+            self.assertEqual(app_module.chat_histories["918905823990"][0]["content"], "last chat msg")
+        finally:
+            app_module.MEMORY_FILE = ""
+            if os.path.exists(mem_path):
+                os.remove(mem_path)
+
+        # Daily scheduler fires 1 auto message and 1 auto call during daytime IST
+        fake_now = datetime(2026, 12, 30, 14, 0, tzinfo=app_module.IST)
+        app_module.daily_auto_state.update(
+            {
+                "date": fake_now.strftime("%Y-%m-%d"),
+                "calls_done": 0,
+                "msgs_done": 0,
+                "next_call_ts": 0.0,
+                "next_msg_ts": 0.0,
+            }
+        )
+        app_module.chat_logs["918905823990"] = [{"direction": "in", "text": "hi", "time": "10:00:00"}]
+        with (
+            patch.object(app_module, "send_text_message", new=AsyncMock(return_value=True)) as mock_msg,
+            patch.object(app_module, "initiate_outbound_call", new=AsyncMock()) as mock_call,
+        ):
+            await app_module.run_daily_scheduler_tick(fake_now)
+            mock_msg.assert_awaited_once()
+            mock_call.assert_awaited_once()
+            self.assertEqual(app_module.daily_auto_state["msgs_done"], 1)
+            self.assertEqual(app_module.daily_auto_state["calls_done"], 1)
 
     async def test_webhook_verify_success_and_failure(self):
         ok_req = FakeRequest(
@@ -405,7 +464,7 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
                                     {
                                         "from": "918239900206",
                                         "type": "text",
-                                        "text": {"body": "Babu call karna"},
+                                        "text": {"body": "Call karna"},
                                     }
                                 ],
                             }
