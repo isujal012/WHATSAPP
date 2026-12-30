@@ -1034,7 +1034,7 @@ ADMIN_HTML = """<!DOCTYPE html>
       const to = (document.getElementById("targetNumber").value || selectedContact).trim();
       if (!to) return setNote("Enter a target number first.");
       const res = await postJson("/api/call", { to, loop });
-      setNote(res.ok ? (loop ? "Call loop started for " + to : "Calling " + to) : (res.error || "Failed"));
+      setNote(res.ok ? (loop ? "Call loop started for " + to : "Calling " + to + " in " + (res.delay || 7) + "s...") : (res.error || "Failed"));
       refresh();
     }
 
@@ -1211,11 +1211,18 @@ async def api_stats():
     }
 
 
+async def delayed_outbound_call(phone_id: str, to_number: str, delay_seconds: float) -> None:
+    if delay_seconds > 0:
+        await asyncio.sleep(delay_seconds)
+    await initiate_outbound_call(phone_id, to_number)
+
+
 @app.post("/api/call")
 async def api_call(request: Request):
     body = await request.json()
     to_number = "".join(ch for ch in str(body.get("to", "")) if ch.isdigit())
     loop = bool(body.get("loop", False))
+    delay = float(body.get("delay", 0.0 if loop else 7.0))
     phone_id = os.getenv("PHONE_NUMBER_ID", "1508251375704547")
     if not to_number:
         return {"ok": False, "error": "Missing target phone number"}
@@ -1224,8 +1231,8 @@ async def api_call(request: Request):
         outbound_retry_counts[to_number] = 0
     else:
         outbound_loop_targets.pop(to_number, None)
-    asyncio.create_task(initiate_outbound_call(phone_id, to_number))
-    return {"ok": True, "to": to_number, "loop": loop}
+    asyncio.create_task(delayed_outbound_call(phone_id, to_number, delay))
+    return {"ok": True, "to": to_number, "loop": loop, "delay": delay}
 
 
 @app.post("/api/stop-loop")

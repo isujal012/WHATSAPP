@@ -234,10 +234,18 @@ class WhatsAppAutoPickupTests(unittest.IsolatedAsyncioTestCase):
             call_resp = await app_module.api_call(
                 FakeRequest(body_bytes=json.dumps({"to": "918905823990", "loop": True}).encode())
             )
-            self.assertEqual(call_resp, {"ok": True, "to": "918905823990", "loop": True})
+            self.assertEqual(call_resp, {"ok": True, "to": "918905823990", "loop": True, "delay": 0.0})
             await asyncio.sleep(0)
             mock_call.assert_awaited_once()
             self.assertIn("918905823990", app_module.outbound_loop_targets)
+
+        with patch.object(app_module, "delayed_outbound_call", new=AsyncMock()) as mock_delayed:
+            once_resp = await app_module.api_call(
+                FakeRequest(body_bytes=json.dumps({"to": "918905823990", "loop": False}).encode())
+            )
+            self.assertEqual(once_resp, {"ok": True, "to": "918905823990", "loop": False, "delay": 7.0})
+            await asyncio.sleep(0)
+            mock_delayed.assert_awaited_once_with("1508251375704547", "918905823990", 7.0)
 
         await app_module.api_stop_loop(FakeRequest(body_bytes=json.dumps({"to": "918905823990"}).encode()))
         self.assertNotIn("918905823990", app_module.outbound_loop_targets)
